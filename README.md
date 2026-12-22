@@ -4,22 +4,23 @@ Live Android screen mirroring, interactive mouse/keyboard control, and human-age
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td align="center" valign="top">
-      <img src="docs/assets/mobile-panel-live.png" alt="Hermes Mobile Panel live Android screen mirroring inside Hermes Desktop" width="320" /><br />
-      <sub>Live H.264 Android mirroring, control bar, and hardware navigation inside Hermes Desktop</sub>
-    </td>
-    <td align="center" valign="top">
-      <img src="docs/assets/handover-card.png" alt="Interactive Private Mode human-agent handover card in Hermes chat" width="360" /><br />
-      <sub>Inline Private Mode handover card with tool lockout and one-click return of control</sub>
-    </td>
-  </tr>
-</table>
+![Live H.264 Android screen mirroring inside Hermes Desktop](docs/assets/mobile-panel-live.png)
 
-## What It Does
+*Live H.264 Android mirroring, Agent/Takeover/Private controls, and hardware navigation inside Hermes Desktop.*
 
-Ask Hermes to perform a task on an Android phone (e.g. installing an app and checking offers) alongside [`phone-harness`](https://github.com/phone-harness/phone-harness). When Hermes hits a login screen or 2FA prompt:
+![Interactive Private Mode human-agent handover card in Hermes chat](docs/assets/handover-card.png)
+
+*Inline Private Mode handover card with enforced tool lockout and one-click return of control.*
+
+## Use Cases
+
+- **Android App Developers & QA:** Build and install debug APKs (`adb install -r app-debug.apk`), watch Hermes test flows live right next to your code and chat, pop out the viewer, inspect UI changes in real time, and click **Takeover** whenever you want to tap through a screen manually. Works with both physical Android phones and local **Android Emulators** (`emulator-5554`).
+- **Human-in-the-Loop Mobile Automation:** Pair with [`phone-harness`](https://github.com/phone-harness/phone-harness) so Hermes can operate mobile-only apps and hand over logins, 2FA prompts, or approvals safely in **Private Mode** without ever seeing your credentials.
+- **Zero-Tunnel Remote Phone Control:** Operate a USB-attached Android device plugged into a remote Linux/macOS Hermes host from any Windows/macOS/Linux Desktop or HTTPS browser — reusing your existing authenticated Hermes gateway with no extra exposed ports.
+
+## How Human-Agent Handover Works
+
+Ask Hermes to perform a task on an Android phone alongside [`phone-harness`](https://github.com/phone-harness/phone-harness). When Hermes reaches a login screen or 2FA prompt:
 
 1. Hermes calls `phone_request_handover` and enters **Private Mode**.
 2. The right-hand **Mobile Panel** opens and connects to the live Android screen.
@@ -37,23 +38,43 @@ You can also open and control the Android device independently at any time — *
 - **Human-in-the-loop handover & enforced Private Mode:** 6 agent tools (`phone_view_open`, `phone_view_close`, `phone_get_control_state`, `phone_request_handover`, `phone_cancel_handover`, `phone_resume`), inline chat cards (`::hermes-mobile-panel-handover{id="..."}`), fail-closed timeouts/cancellations, and `pre_tool_call` lockout.
 - **Native Desktop & Webapp polish:** Floating draggable pop-out viewer, fullscreen mode, collapsible device health drawer (battery, temp, Android OS, Wi-Fi, Phone Harness status, session timer), quality presets (`720p` → `Native · 60fps`), Settings page (`Settings → Plugins → Mobile Panel`), status bar chip, Command Palette commands, and rebindable keyboard shortcuts (`Ctrl+Shift+M` / `Cmd+Shift+M`).
 
+## Prerequisites (Host & Android Setup)
+
+No root and no unlocked bootloader are required — stock Android works out of the box, as do Android Emulators.
+
+### 1. On the Hermes Host (where the Android device connects)
+Install **ADB (Android Platform Tools)**:
+- **Debian / Ubuntu:** `sudo apt install adb`
+- **macOS (Homebrew):** `brew install android-platform-tools`
+- **Windows:** `winget install Google.PlatformTools` (or download Android SDK Platform Tools)
+
+### 2. On Your Android Device (or Emulator)
+- **Physical phone (USB or Wireless ADB):**
+  1. Open **Settings → About phone** and tap **Build number** 7 times to enable **Developer options**.
+  2. Open **Settings → Developer options** and turn on **USB debugging**.
+  3. *(Samsung One UI)* If USB debugging is blocked, disable **Auto Blocker** under **Settings → Security and privacy → Auto Blocker**.
+  4. Connect the phone to the Hermes host via USB (or pair over Wi-Fi with `adb pair` / `adb connect`), unlock the phone, and accept the **Allow USB debugging** prompt (*Always allow from this computer*).
+  5. Verify on the Hermes host that `adb devices` lists your device as `device` (not `unauthorized` or `offline`).
+- **Android Emulator:** Start any AVD from Android Studio / `emulator`; it automatically registers with `adb devices` (`emulator-5554`) and can be selected in the Mobile Panel dropdown.
+- *(Optional tips for a dedicated 24/7 desk/CI phone: enable **Disable adb authorization timeout** in Developer options, set battery charge protection to 80%, and keep banking apps, government eIDs, and password managers off dedicated unlocked devices.)*
+
 ## Compatibility Matrix
 
 | Layer | Supported | Notes |
 | --- | --- | --- |
-| **Hermes Agent host** | Linux, macOS, Windows (`>= 0.21.6`) | Requires `adb` (Android Platform Tools) on the host where the Android phone is connected. |
+| **Hermes Agent host** | Linux, macOS, Windows (`>= 0.21.6`) | Requires `adb` (Android Platform Tools) on the host where the Android device is connected. |
 | **Hermes Desktop** | Windows (MSIX / Store & standalone), macOS, Linux | Uses official `@hermes/plugin-sdk` + Chromium WebCodecs. |
 | **Hermes Webapp** | Chrome, Edge, Safari 16.4+, Firefox 130+ | Served automatically from the host over HTTPS/WSS (`VideoDecoder` requires a secure context). |
-| **Android device** | Android 8+ (verified on Android 16 / One UI 8.5) | Stock Android, locked bootloader, no root required. USB or TCP ADB debugging enabled. |
-| **scrcpy server** | `scrcpy-server-v5.1` (Apache-2.0) | Downloaded on demand and verified via pinned SHA-256, or configured via `scrcpy_server_path`. |
-| **Phone Harness** | Optional companion (`>= 0.3.x`) | Not required for manual mirroring/control; paired automatically for AI-driven Android tasks. |
+| **Android device** | Android 8+ (verified on Android 16 / One UI 8.5) & Emulators | Stock Android, locked bootloader, no root required. USB or TCP ADB debugging enabled. |
+| **scrcpy server** | `scrcpy-server-v5.1` (Apache-2.0) | Downloaded on demand from official GitHub Releases and verified via pinned SHA-256, or configured via `scrcpy_server_path`. |
+| **Phone Harness** | Optional companion (`>= 0.3.x`) | Not required for manual mirroring/control or APK testing; paired automatically for AI-driven Android tasks. |
 
-## Quickstart
+## Installation
 
 ### 1. Single-Host Setup (Desktop & Gateway on the same machine)
 
 ```bash
-git clone https://github.com/jdaugaard/hermes-mobile-panel ~/.hermes/plugins/hermes-mobile-panel
+hermes plugins install https://github.com/jdaugaard/hermes-mobile-panel
 hermes plugins enable hermes-mobile-panel --no-allow-tool-override
 hermes gateway restart
 ```
@@ -62,9 +83,9 @@ In Hermes Desktop, press **Ctrl+K → Reload desktop plugins** (or restart Deskt
 
 ### 2. Split-Host / Remote Gateway Setup (e.g. Linux server + Windows/macOS Desktop)
 
-1. **On the Hermes host** (where the Android phone is plugged in via USB ADB):
+1. **On the Hermes host** (where the Android device is connected via ADB):
    ```bash
-   git clone https://github.com/jdaugaard/hermes-mobile-panel ~/.hermes/plugins/hermes-mobile-panel
+   hermes plugins install https://github.com/jdaugaard/hermes-mobile-panel
    hermes plugins enable hermes-mobile-panel --no-allow-tool-override
    hermes gateway restart
    ```
@@ -78,6 +99,12 @@ In Hermes Desktop, press **Ctrl+K → Reload desktop plugins** (or restart Deskt
 ## Configuration
 
 All settings are optional and have sensible defaults. See [`examples/config.yaml`](./examples/config.yaml) for a documented `~/.hermes/config.yaml` snippet, or configure viewer preferences directly in **Settings → Plugins → Mobile Panel**.
+
+## Disclosures
+
+- Runs local `adb` commands on the Hermes host to list devices, read battery/device health, and forward a per-session loopback port (`adb forward tcp:0`).
+- On first stream (unless `scrcpy_server_path` is provided), downloads `scrcpy-server-v5.1` from the official Genymobile GitHub Release and verifies its pinned SHA-256 checksum before pushing it to `/data/local/tmp/hermes-mobile-panel-scrcpy.jar`.
+- Streams H.264 video and control events strictly over your existing authenticated Hermes gateway WebSocket — zero third-party relays, zero telemetry, zero video recording, and zero input logging.
 
 ## Documentation
 
