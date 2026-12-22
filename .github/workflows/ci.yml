@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip pytest fastapi httpx pyyaml
+
+      - name: Run Python unit & API tests
+        run: pytest -q
+
+      - name: Check Desktop plugin ESM syntax & allowed imports
+        run: |
+          node --check desktop/plugin.js
+          python3 - <<'PY'
+          import json, re, yaml
+          from pathlib import Path
+
+          # Verify manifest files parse and versions align
+          plugin_yaml = yaml.safe_load(Path("plugin.yaml").read_text(encoding="utf-8"))
+          dash_manifest = json.loads(Path("dashboard/manifest.json").read_text(encoding="utf-8"))
+          assert plugin_yaml["name"] == dash_manifest["name"] == "hermes-mobile-panel"
+          assert plugin_yaml["version"] == dash_manifest["version"]
+
+          # Verify desktop/plugin.js stays within allowed Hermes Desktop SDK imports
+          js = Path("desktop/plugin.js").read_text(encoding="utf-8")
+          imports = re.findall(r"""from\s+['"]([^'"]+)['"]""", js)
+          allowed = {"@hermes/plugin-sdk", "react", "react/jsx-runtime", "react/jsx-dev-runtime"}
+          disallowed = [imp for imp in imports if imp not in allowed]
+          assert not disallowed, f"Disallowed ESM imports in desktop/plugin.js: {disallowed}"
+          print("Manifest alignment & Desktop SDK import check passed:", imports)
+          PY

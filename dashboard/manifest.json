@@ -1,0 +1,10 @@
+{
+  "name": "hermes-mobile-panel",
+  "label": "Mobile Panel",
+  "description": "Live Android screen mirroring, interactive control, and human-agent handover",
+  "version": "0.3.0",
+  "api": "plugin_api.py",
+  "tab": {
+    "hidden": true
+  }
+}

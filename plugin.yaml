@@ -1,0 +1,53 @@
+name: hermes-mobile-panel
+version: 0.3.0
+manifest_version: 2
+description: Live Android screen mirroring, interactive control, and human-agent handover directly inside Hermes Desktop
+license: MIT
+tags: [android, mobile, scrcpy, desktop, handover]
+requires_hermes: ">=0.21.6"
+provides_tools:
+  - phone_view_open
+  - phone_view_close
+  - phone_get_control_state
+  - phone_request_handover
+  - phone_cancel_handover
+  - phone_resume
+provides_hooks:
+  - pre_tool_call
+config_schema:
+  adb_path:
+    type: string
+    default: ""
+    description: Optional absolute path to the adb binary. Leave empty to auto-detect from PATH.
+  default_serial:
+    type: string
+    default: ""
+    description: Optional preferred Android device serial. Leave empty to select the first ready device.
+  scrcpy_server_path:
+    type: string
+    default: ""
+    description: Optional path to a local scrcpy-server-v5.1 binary. Leave empty to use the managed SHA-256 verified binary.
+  max_size:
+    type: integer
+    default: 1280
+    description: Maximum video dimension (width or height in pixels).
+  max_fps:
+    type: integer
+    default: 30
+    description: Maximum video frame rate.
+  video_bit_rate:
+    type: integer
+    default: 4000000
+    description: Target H.264 video bitrate in bits per second.
+  power_on:
+    type: bool
+    default: true
+    description: Wake the Android display when a viewing session starts.
+  power_off_on_close:
+    type: bool
+    default: false
+    description: Turn the physical screen off when the viewing session closes.
+  turn_screen_off:
+    type: bool
+    default: false
+    description: Start mirroring with the physical Android display powered off (OLED screen-off mirroring).
