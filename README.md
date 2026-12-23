@@ -25,7 +25,7 @@ Ask Hermes to perform a task on an Android phone alongside [`phone-harness`](htt
 1. Hermes calls `phone_request_handover` and enters **Private Mode**.
 2. The right-hand **Mobile Panel** opens and connects to the live Android screen.
 3. An interactive handover card appears directly in the chat transcript.
-4. Hermes's `pre_tool_call` hook locks out `phone_exec`, `terminal`, `execute_code`, `vision_analyze`, and `computer_use` while keyboard input is isolated from the chat composer.
+4. Hermes's `pre_tool_call` hook locks out `phone_exec`, `terminal`, `execute_code`, `process_manage`, `vision_analyze`, `computer_use`, and writes to the plugin's own state files while keyboard input is isolated from the chat composer.
 5. You sign in with your mouse and keyboard directly inside Hermes, then click **I've logged in · Return control**.
 6. Hermes automatically resumes from the current app state.
 
@@ -62,7 +62,7 @@ Install **ADB (Android Platform Tools)**:
 
 | Layer | Supported | Notes |
 | --- | --- | --- |
-| **Hermes Agent host** | Linux, macOS, Windows (`>= 0.21.6`) | Requires `adb` (Android Platform Tools) on the host where the Android device is connected. |
+| **Hermes Agent host** | Linux, macOS, Windows (`>= 1.0.0`) | Requires `adb` (Android Platform Tools) on the host where the Android device is connected. |
 | **Hermes Desktop** | Windows (MSIX / Store & standalone), macOS, Linux | Uses official `@hermes/plugin-sdk` + Chromium WebCodecs. |
 | **Hermes Webapp** | Chrome, Edge, Safari 16.4+, Firefox 130+ | Served automatically from the host over HTTPS/WSS (`VideoDecoder` requires a secure context). |
 | **Android device** | Android 8+ (verified on Android 16 / One UI 8.5) & Emulators | Stock Android, locked bootloader, no root required. USB or TCP ADB debugging enabled. |

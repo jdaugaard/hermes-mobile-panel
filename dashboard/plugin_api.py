@@ -59,11 +59,7 @@ _streams_lock = asyncio.Lock()
 
 
 def _hermes_home() -> Path:
-    try:
-        from hermes_cli.config import get_process_hermes_home
-        return Path(get_process_hermes_home()).resolve()
-    except Exception:
-        return Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")).expanduser().resolve()
+    return _state_mod.active_hermes_home()
 
 
 def _plugin_data_dir() -> Path:
@@ -71,26 +67,7 @@ def _plugin_data_dir() -> Path:
 
 
 def _plugin_config() -> dict[str, Any]:
-    defaults: dict[str, Any] = {
-        "adb_path": "",
-        "default_serial": "",
-        "scrcpy_server_path": "",
-        "max_size": 1280,
-        "max_fps": 30,
-        "video_bit_rate": 4_000_000,
-        "power_on": True,
-        "power_off_on_close": False,
-        "turn_screen_off": False,
-    }
-    try:
-        from hermes_cli.config import load_config
-        cfg = load_config() or {}
-        plugin_cfg = ((cfg.get("plugins") or {}).get("config") or {}).get(PLUGIN_ID) or {}
-        if isinstance(plugin_cfg, dict):
-            defaults.update({k: v for k, v in plugin_cfg.items() if v is not None})
-    except Exception:
-        pass
-    return defaults
+    return _state_mod.load_plugin_settings()
 
 
 def _caller_identity(request: Request) -> tuple[dict[str, str], Optional[str], Optional[str]]:
@@ -185,7 +162,10 @@ async def get_status():
     except Exception as exc:
         server_error = str(exc)
 
-    control_snapshot = _store.snapshot()
+    try:
+        control_snapshot = _store.snapshot()
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
     return {
         "plugin": PLUGIN_ID,
         "version": PLUGIN_VERSION,
@@ -218,8 +198,11 @@ async def get_device_info(serial: str = Query(default="")):
     if device is None:
         raise HTTPException(404, "No ready Android device connected")
 
-    # Respect Private Mode: never query foreground app / window focus while private!
-    dev_state = _store.get_device_state(device.serial)
+    # Respect Private Mode: never query foreground app / window focus while private (fail closed)!
+    try:
+        dev_state = _store.get_device_state(device.serial)
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
     is_private = bool(dev_state.get("anyPrivate") or dev_state["device"]["mode"] == "private")
     health = await _bridge.get_device_health(
         adb_path,
@@ -234,10 +217,13 @@ async def get_device_info(serial: str = Query(default="")):
 
 @router.get("/state")
 async def get_control_state(serial: str = Query(default="")):
-    return {
-        "snapshot": _store.snapshot(),
-        "deviceState": _store.get_device_state(serial),
-    }
+    try:
+        return {
+            "snapshot": _store.snapshot(),
+            "deviceState": _store.get_device_state(serial),
+        }
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
 
 
 @router.post("/mode")
@@ -249,36 +235,42 @@ async def set_control_mode(request: Request):
     if mode not in _state_mod.VALID_MODES:
         raise HTTPException(400, f"Invalid mode {mode!r}; expected agent, takeover, or private")
 
-    # If human explicitly returns to agent mode, also clear any pending handover on that device
-    if mode == "agent":
-        snap = _store.snapshot()
-        key = serial or "__default__"
-        for hid, h in list(snap.get("handovers", {}).items()):
-            if h.get("status") in ("pending", "timed_out") and h.get("serial") in (key, "__default__", serial):
-                try:
-                    _store.complete_handover(hid, note="Returned to Agent mode by user", return_to_agent=True)
-                except KeyError:
-                    pass
-    entry = _store.set_mode(
-        serial,
-        mode,
-        updated_by="human",
-        reason=reason,
-        clear_handover=(mode == "agent"),
-    )
-    return {"ok": True, "device": entry, "snapshot": _store.snapshot()}
+    try:
+        # If human explicitly returns to agent mode, also clear any pending handover on that device
+        if mode == "agent":
+            snap = _store.snapshot()
+            key = serial or "__default__"
+            for hid, h in list(snap.get("handovers", {}).items()):
+                if h.get("status") in ("pending", "timed_out") and h.get("serial") in (key, "__default__", serial):
+                    try:
+                        _store.complete_handover(hid, note="Returned to Agent mode by user", return_to_agent=True)
+                    except KeyError:
+                        pass
+        entry = _store.set_mode(
+            serial,
+            mode,
+            updated_by="human",
+            reason=reason,
+            clear_handover=(mode == "agent"),
+        )
+        return {"ok": True, "device": entry, "snapshot": _store.snapshot()}
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
 
 
 @router.get("/handover/{handover_id}")
 async def get_handover(handover_id: str):
-    handover = _store.get_handover(handover_id)
-    if handover is None:
-        raise HTTPException(404, f"Handover '{handover_id}' not found")
-    return {
-        "ok": True,
-        "handover": handover,
-        "deviceState": _store.get_device_state(handover.get("serial", "")),
-    }
+    try:
+        handover = _store.get_handover(handover_id)
+        if handover is None:
+            raise HTTPException(404, f"Handover '{handover_id}' not found")
+        return {
+            "ok": True,
+            "handover": handover,
+            "deviceState": _store.get_device_state(handover.get("serial", "")),
+        }
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
 
 
 @router.post("/handover/{handover_id}/complete")
@@ -292,9 +284,12 @@ async def complete_handover(handover_id: str, request: Request):
             note=note,
             return_to_agent=return_to_agent,
         )
+        snap = _store.snapshot()
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return {"ok": True, "handover": handover, "snapshot": _store.snapshot()}
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    return {"ok": True, "handover": handover, "snapshot": snap}
 
 
 @router.post("/handover/{handover_id}/cancel")
@@ -303,9 +298,12 @@ async def cancel_handover(handover_id: str, request: Request):
     note = str(body.get("note") or "")
     try:
         handover = _store.cancel_handover(handover_id, cancelled_by="human", note=note)
+        snap = _store.snapshot()
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
-    return {"ok": True, "handover": handover, "snapshot": _store.snapshot()}
+    except _state_mod.ControlStateError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    return {"ok": True, "handover": handover, "snapshot": snap}
 
 
 # ---------------------------------------------------------------------------

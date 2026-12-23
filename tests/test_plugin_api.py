@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 import tempfile
+import types
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -25,7 +27,7 @@ def _make_test_app(monkeypatch, tmp_path: Path):
     sb = api._bridge
     cs = api._state_mod
 
-    store = cs.ControlStateStore(tmp_path / "state.json")
+    store = cs.ControlStateStore(tmp_path / "lock.json")
     fake_device = sb.AndroidDevice(
         serial="TESTDEV001",
         state="device",
@@ -52,7 +54,7 @@ def _make_test_app(monkeypatch, tmp_path: Path):
         return data
 
     monkeypatch.setattr(api, "_store", store)
-    monkeypatch.setattr(sb, "find_adb", lambda configured="": "/usr/bin/adb")
+    monkeypatch.setattr(sb, "find_adb", lambda configured="": configured or "/usr/bin/adb")
     monkeypatch.setattr(sb, "list_devices", fake_list_devices)
     monkeypatch.setattr(sb, "get_device_health", fake_health)
     monkeypatch.setattr(sb, "resolve_scrcpy_server", lambda *a, **kw: tmp_path / "scrcpy-server-v5.1")
@@ -60,12 +62,12 @@ def _make_test_app(monkeypatch, tmp_path: Path):
 
     app = FastAPI()
     app.include_router(api.router, prefix="/api/plugins/hermes-mobile-panel")
-    return TestClient(app), store
+    return TestClient(app), store, api
 
 
 def test_status_and_device_info_private_mode_redaction(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
-        client, store = _make_test_app(monkeypatch, Path(td))
+        client, store, _ = _make_test_app(monkeypatch, Path(td))
 
         r = client.get("/api/plugins/hermes-mobile-panel/status")
         assert r.status_code == 200
@@ -87,10 +89,15 @@ def test_status_and_device_info_private_mode_redaction(monkeypatch):
         assert "foregroundApp" not in r_priv.json()
         assert r_priv.json()["privateMode"] is True
 
+        # Corrupt state MUST fail closed (500, never leak foregroundApp)
+        store.lock_path.write_text("{corrupt", encoding="utf-8")
+        r_corrupt = client.get("/api/plugins/hermes-mobile-panel/device-info?serial=TESTDEV001")
+        assert r_corrupt.status_code == 500
+
 
 def test_mode_and_handover_rest_endpoints(monkeypatch):
     with tempfile.TemporaryDirectory() as td:
-        client, store = _make_test_app(monkeypatch, Path(td))
+        client, store, _ = _make_test_app(monkeypatch, Path(td))
 
         # Switch to takeover via REST
         r_mode = client.post(
@@ -127,3 +134,46 @@ def test_mode_and_handover_rest_endpoints(monkeypatch):
         assert r_cancel.status_code == 200
         assert r_cancel.json()["handover"]["status"] == "cancelled"
         assert store.get_device_state("TESTDEV001")["device"]["mode"] == "takeover"
+
+
+def test_plugin_reads_saved_entries_settings_with_precedence(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        client, _, api = _make_test_app(monkeypatch, Path(td))
+
+        fake_cfg = {
+            "plugins": {
+                "config": {
+                    "hermes-mobile-panel": {
+                        "max_size": 720,
+                        "max_fps": 24,
+                        "default_serial": "LEGACY_SERIAL",
+                    }
+                },
+                "entries": {
+                    "hermes-mobile-panel": {
+                        "settings": {
+                            "max_size": 1600,
+                            "max_fps": 60,
+                            "video_bit_rate": 8_000_000,
+                            "default_serial": "SAVED_SERIAL",
+                            "turn_screen_off": True,
+                        }
+                    }
+                },
+            }
+        }
+        hc_pkg = types.ModuleType("hermes_cli")
+        cfg_mod = types.ModuleType("hermes_cli.config")
+        cfg_mod.load_config_readonly = lambda: fake_cfg
+        monkeypatch.setitem(sys.modules, "hermes_cli", hc_pkg)
+        monkeypatch.setitem(sys.modules, "hermes_cli.config", cfg_mod)
+
+        r = client.get("/api/plugins/hermes-mobile-panel/status")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["defaultSerial"] == "SAVED_SERIAL"
+        assert body["defaults"]["maxSize"] == 1600
+        assert body["defaults"]["maxFps"] == 60
+        assert body["defaults"]["videoBitRate"] == 8_000_000
+        assert body["defaults"]["turnScreenOff"] is True
+        assert api._plugin_config()["default_serial"] == "SAVED_SERIAL"

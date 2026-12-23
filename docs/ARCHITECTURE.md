@@ -26,7 +26,7 @@ Hermes Mobile Panel is a unified Hermes plugin (backend + Desktop/Webapp fronten
 │   └─ Bundled skill registration (skills/hermes-mobile-panel/)        │
 │                                                                      │
 │  dashboard/control_state.py                                          │
-│   └─ Atomic JSON state (~/.hermes/plugin-data/.../state.json)        │
+│   └─ File-locked shared lock.json + profile-scoped handovers.json    │
 │      + broadcast_plugin_event() push to connected Desktop clients    │
 │                                                                      │
 │  dashboard/plugin_api.py  (mounted at /api/plugins/hermes-mobile-panel)│

@@ -3,7 +3,7 @@
 ## No Android device detected
 - Run `adb devices -l` on the **Hermes host** (the machine running `hermes-gateway`, not necessarily your Desktop workstation).
 - If the device shows `unauthorized`, unlock the phone and accept the **Allow USB debugging** prompt (check *Always allow from this computer*).
-- If `adb` is not on the service `PATH`, set `plugins.config.hermes-mobile-panel.adb_path` in `~/.hermes/config.yaml` to the full path (e.g. `/usr/bin/adb`).
+- If `adb` is not on the service `PATH`, set `plugins.entries.hermes-mobile-panel.settings.adb_path` in `~/.hermes/config.yaml` (or via **Settings → Plugins → Mobile Panel**) to the full path (e.g. `/usr/bin/adb`).
 
 ## Panel shows "No ready device" or old UI after updating
 - **Frontend (`desktop/plugin.js`):** In Hermes Desktop, run **Ctrl+K → Reload desktop plugins** (or restart Desktop). On split-host setups, make sure you copied the latest `desktop/plugin.js` to your workstation's `desktop-plugins/hermes-mobile-panel/plugin.js`:
@@ -23,7 +23,7 @@
 - Ensure your reverse proxy (Caddy, Nginx, Traefik) supports WebSocket upgrades (`Upgrade` / `Connection` headers) and forwards `Sec-WebSocket-Protocol` untouched to Hermes without buffering.
 
 ## Agent still blocked after closing a handover
-- By design, **cancelling or timing out** a handover never automatically returns control to the agent (fail-closed safety). Click **Agent** in the Mobile Panel's **Control** bar (or **Return control to Hermes**) to re-enable agent access.
+- By design, **cancelling or timing out** a handover never automatically returns phone control to the agent (fail-closed safety). When a Private Mode handover times out, general tools (`terminal`, `execute_code`, `process_manage`, `vision_analyze`, `computer_use`) are released while phone control stays paused in Takeover Mode. Click **Agent** in the Mobile Panel's **Control** bar (or **Return control to Hermes**) to re-enable agent access.
 
 ## Orphaned ADB forwards after a crash
 - Inspect active forwards on the Hermes host with `adb forward --list` and remove any stale `localabstract:scrcpy_*` entry with `adb forward --remove tcp:<port>`.

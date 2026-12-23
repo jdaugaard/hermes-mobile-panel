@@ -1,13 +1,20 @@
-"""Unit tests for control_state, handover lifecycle, and Private Mode pre_tool_call enforcement."""
+"""Unit tests for control_state, handover lifecycle, Private Mode enforcement, locking, and profile isolation."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "dashboard"))
@@ -15,17 +22,26 @@ sys.path.insert(0, str(ROOT / "dashboard"))
 import control_state  # noqa: E402
 
 
-def _load_plugin_init():
-    spec = importlib.util.spec_from_file_location("hermes_mobile_panel_init_test", ROOT / "__init__.py")
+def _load_plugin_init(mod_name: str = "hermes_mobile_panel_init_test"):
+    spec = importlib.util.spec_from_file_location(mod_name, ROOT / "__init__.py")
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
+def _load_separate_control_state(mod_name: str):
+    spec = importlib.util.spec_from_file_location(mod_name, ROOT / "dashboard" / "control_state.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_handover_lifecycle_and_fail_closed_cancel():
     with tempfile.TemporaryDirectory() as td:
-        store = control_state.ControlStateStore(Path(td) / "state.json")
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
 
         # Initial mode is agent
         st = store.get_device_state("DEV1")
@@ -44,17 +60,25 @@ def test_handover_lifecycle_and_fail_closed_cancel():
         assert ho["mode"] == "private"
         assert store.get_device_state("DEV1")["device"]["mode"] == "private"
 
-        # Security invariant: agent CANNOT unlock private mode
-        try:
-            store.set_mode("DEV1", "agent", updated_by="agent")
-            assert False, "Agent must not be allowed to exit private mode"
-        except PermissionError:
-            pass
+        # Security invariant: agent CANNOT unlock or weaken private mode
+        for target_mode in ("agent", "takeover"):
+            try:
+                store.set_mode("DEV1", target_mode, updated_by="agent")
+                assert False, f"Agent must not be allowed to transition private -> {target_mode}"
+            except PermissionError:
+                pass
 
-        # Cancelling handover keeps device safely paused (NOT agent!)
+        # Cancelling handover by human drops private -> takeover (NOT agent!)
         cancelled = store.cancel_handover(ho["id"], cancelled_by="human")
         assert cancelled["status"] == "cancelled"
         assert store.get_device_state("DEV1")["device"]["mode"] == "takeover"
+
+        # Agent still cannot unlock takeover mode
+        try:
+            store.set_mode("DEV1", "agent", updated_by="agent")
+            assert False, "Agent must not be allowed to exit takeover mode"
+        except PermissionError:
+            pass
 
         # New handover completed by human returns control to agent
         ho2 = store.request_handover(serial="DEV1", reason="2FA check", mode="private")
@@ -63,39 +87,92 @@ def test_handover_lifecycle_and_fail_closed_cancel():
         assert store.get_device_state("DEV1")["device"]["mode"] == "agent"
 
 
-def test_handover_timeout_never_returns_control_to_agent():
+def test_handover_timeout_releases_general_tools_but_keeps_phone_paused():
     with tempfile.TemporaryDirectory() as td:
-        store = control_state.ControlStateStore(Path(td) / "state.json")
-        ho = store.request_handover(serial="DEV2", reason="Login", mode="private", timeout_seconds=30)
-
-        # Manually backdate expires_at to simulate timeout
-        raw = json.loads(store.path.read_text(encoding="utf-8"))
-        raw["handovers"][ho["id"]]["expires_at"] = time.time() - 10
-        store.path.write_text(json.dumps(raw), encoding="utf-8")
-
-        fetched = store.get_handover(ho["id"])
-        assert fetched["status"] == "timed_out"
-        # Control MUST still be private (never unexpectedly returned to agent!)
-        assert store.get_device_state("DEV2")["device"]["mode"] == "private"
-
-
-def test_pre_tool_call_enforces_private_and_takeover_modes():
-    with tempfile.TemporaryDirectory() as td:
-        store = control_state.ControlStateStore(Path(td) / "state.json")
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
         plugin = _load_plugin_init()
-        orig_store_fn = plugin._store
+        orig_store = plugin._store
         plugin._store = lambda: store
         try:
-            # Agent mode allows phone_exec & terminal
+            ho = store.request_handover(serial="DEV2", reason="Login", mode="private", timeout_seconds=30)
+
+            # While active, general tools AND phone_exec are blocked
+            assert plugin._on_pre_tool_call("terminal", {"command": "ls -la"})["action"] == "block"
+            assert plugin._on_pre_tool_call("process_manage", {"action": "list"})["action"] == "block"
+            assert plugin._on_pre_tool_call("phone_exec", {"code": "screen()"})["action"] == "block"
+
+            # Simulate expiration in both lock and handover files
+            lock_raw = json.loads(store.lock_path.read_text(encoding="utf-8"))
+            lock_raw["devices"]["DEV2"]["private_expires_at"] = time.time() - 10
+            store.lock_path.write_text(json.dumps(lock_raw), encoding="utf-8")
+
+            ho_raw = json.loads(store.handovers_path.read_text(encoding="utf-8"))
+            ho_raw["handovers"][ho["id"]]["expires_at"] = time.time() - 10
+            store.handovers_path.write_text(json.dumps(ho_raw), encoding="utf-8")
+
+            # Timeout downgrades private -> takeover (never agent!)
+            fetched = store.get_handover(ho["id"])
+            assert fetched["status"] == "timed_out"
+            assert store.get_device_state("DEV2")["device"]["mode"] == "takeover"
+
+            # General tools are released after timeout
+            assert plugin._on_pre_tool_call("terminal", {"command": "ls -la"}) is None
+            assert plugin._on_pre_tool_call("execute_code", {"code": "print(1)"}) is None
+            assert plugin._on_pre_tool_call("process_manage", {"action": "list"}) is None
+            assert plugin._on_pre_tool_call("vision_analyze", {"image_url": "a.png"}) is None
+            assert plugin._on_pre_tool_call("computer_use", {"action": "screenshot"}) is None
+
+            # Phone control remains paused!
+            assert plugin._on_pre_tool_call("phone_exec", {"code": "screen()"})["action"] == "block"
+            assert plugin._on_pre_tool_call("terminal", {"command": "adb devices"})["action"] == "block"
+            assert plugin._on_pre_tool_call("process_manage", {"action": "write", "data": "adb shell tap 1 2"})["action"] == "block"
+
+            # phone_resume still refuses until human explicitly returns control
+            resume = json.loads(plugin.phone_resume({"serial": "DEV2"}))
+            assert resume["ok"] is False
+            assert resume["mode"] == "takeover"
+        finally:
+            plugin._store = orig_store
+
+
+def test_pre_tool_call_enforces_private_takeover_process_manage_and_state_file_protection():
+    with tempfile.TemporaryDirectory() as td:
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
+        plugin = _load_plugin_init()
+        orig_store = plugin._store
+        orig_desktop = plugin._check_desktop_can_respond
+        orig_phone = plugin._check_phone_connected
+        plugin._store = lambda: store
+        plugin._check_desktop_can_respond = lambda: (True, "")
+        plugin._check_phone_connected = lambda serial="": (True, serial or "DEV3")
+        try:
+            # Agent mode allows phone_exec & terminal, but still blocks direct writes to state files
             assert plugin._on_pre_tool_call("phone_exec", {"code": "screen()"}) is None
             assert plugin._on_pre_tool_call("terminal", {"command": "adb devices"}) is None
+            assert plugin._on_pre_tool_call("write_file", {"path": str(store.lock_path), "content": "{}"})["action"] == "block"
+            assert plugin._on_pre_tool_call("patch", {"path": str(store.handovers_path), "old_string": "a", "new_string": "b"})["action"] == "block"
+            assert plugin._on_pre_tool_call(
+                "patch",
+                {"patch": f"*** Begin Patch\n*** Update File: {store.lock_path}\n@@\n*** End Patch"},
+            )["action"] == "block"
+            assert plugin._on_pre_tool_call(
+                "write_file",
+                {"path": "/home/user/.hermes/plugin-data/hermes-mobile-panel/lock.json", "content": "{}"},
+            )["action"] == "block"
+            # Unrelated file writes are allowed
+            assert plugin._on_pre_tool_call("write_file", {"path": "/tmp/unrelated.txt", "content": "ok"}) is None
 
-            # Private mode hard-blocks phone_exec, terminal, execute_code, vision_analyze
+            # Symlink pointing to lock file must also be blocked
+            symlink_path = Path(td) / "innocent.json"
+            symlink_path.symlink_to(store.lock_path)
+            assert plugin._on_pre_tool_call("write_file", {"path": str(symlink_path), "content": "{}"})["action"] == "block"
+
+            # Private mode hard-blocks phone_exec, terminal, execute_code, process_manage, vision_analyze, computer_use
             res_json = json.loads(plugin.phone_request_handover({"reason": "Login", "mode": "private", "serial": "DEV3"}))
             assert res_json["ok"] is True
             assert res_json["directive"].startswith("::hermes-mobile-panel-handover{id=")
 
-            for blocked in ("phone_exec", "terminal", "execute_code", "vision_analyze", "computer_use"):
+            for blocked in ("phone_exec", "terminal", "execute_code", "process_manage", "vision_analyze", "computer_use"):
                 verdict = plugin._on_pre_tool_call(blocked, {"command": "echo hi"})
                 assert verdict is not None and verdict["action"] == "block", f"{blocked} should be blocked"
 
@@ -104,11 +181,15 @@ def test_pre_tool_call_enforces_private_and_takeover_modes():
             assert resume_blocked["ok"] is False
             assert resume_blocked["mode"] == "private"
 
-            # Takeover mode blocks phone_exec and adb shell commands, allows unrelated terminal
+            # Takeover mode blocks phone_exec, adb/state commands in terminal/execute_code/process_manage
             store.set_mode("DEV3", "takeover", updated_by="human")
             assert plugin._on_pre_tool_call("phone_exec", {"code": "tap(1,2)"})["action"] == "block"
             assert plugin._on_pre_tool_call("terminal", {"command": "adb shell screencap"})["action"] == "block"
+            assert plugin._on_pre_tool_call("terminal", {"command": f"rm -f {store.lock_path}"})["action"] == "block"
+            assert plugin._on_pre_tool_call("execute_code", {"code": "open('plugin-data/hermes-mobile-panel/lock.json', 'w')"})["action"] == "block"
+            assert plugin._on_pre_tool_call("process_manage", {"action": "write", "data": "adb devices"})["action"] == "block"
             assert plugin._on_pre_tool_call("terminal", {"command": "ls -la"}) is None
+            assert plugin._on_pre_tool_call("process_manage", {"action": "list"}) is None
 
             # Human returns control to agent -> unblocked
             store.set_mode("DEV3", "agent", updated_by="human")
@@ -116,4 +197,231 @@ def test_pre_tool_call_enforces_private_and_takeover_modes():
             resume_ok = json.loads(plugin.phone_resume({"serial": "DEV3"}))
             assert resume_ok["ok"] is True
         finally:
-            plugin._store = orig_store_fn
+            plugin._store = orig_store
+            plugin._check_desktop_can_respond = orig_desktop
+            plugin._check_phone_connected = orig_phone
+
+
+def test_fail_closed_when_state_is_corrupt_or_unreadable():
+    with tempfile.TemporaryDirectory() as td:
+        lock_file = Path(td) / "lock.json"
+        store = control_state.ControlStateStore(lock_file)
+        plugin = _load_plugin_init()
+        orig_store = plugin._store
+        plugin._store = lambda: store
+        try:
+            # 1. Corrupt JSON raises ControlStateError and blocks all Private Mode tools
+            lock_file.write_text("{corrupt json", encoding="utf-8")
+            try:
+                store.lock_snapshot()
+                assert False, "Corrupt lock file must raise ControlStateError"
+            except control_state.ControlStateError:
+                pass
+
+            for tool in ("phone_exec", "terminal", "execute_code", "process_manage", "vision_analyze", "computer_use"):
+                verdict = plugin._on_pre_tool_call(tool, {"command": "echo hi"})
+                assert verdict is not None and verdict["action"] == "block", f"{tool} must fail closed on corrupt JSON"
+
+            # 2. Invalid mode value also fails closed
+            lock_file.write_text(json.dumps({"version": 2, "devices": {"DEV1": {"mode": "bogus"}}}), encoding="utf-8")
+            try:
+                store.snapshot()
+                assert False, "Invalid mode must raise ControlStateError"
+            except control_state.ControlStateError:
+                pass
+            assert plugin._on_pre_tool_call("phone_exec", {})["action"] == "block"
+
+            # 3. Unreadable file permissions (non-root POSIX) also fails closed
+            if os.name != "nt" and os.geteuid() != 0:
+                lock_file.write_text(json.dumps({"version": 2, "devices": {}}), encoding="utf-8")
+                os.chmod(lock_file, 0)
+                try:
+                    assert plugin._on_pre_tool_call("phone_exec", {})["action"] == "block"
+                    assert plugin._on_pre_tool_call("terminal", {"command": "ls"})["action"] == "block"
+                finally:
+                    os.chmod(lock_file, stat.S_IRUSR | stat.S_IWUSR)
+        finally:
+            plugin._store = orig_store
+
+
+def test_handover_refused_without_desktop_or_phone(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
+        plugin = _load_plugin_init()
+        monkeypatch.setattr(plugin, "_store", lambda: store)
+
+        # Fake Desktop readiness helper using fake plugin_session / cron / session_context modules
+        def _install_fake_hermes(
+            *,
+            cron_exec=None,
+            platform="local",
+            cron_env="",
+            source="gui",
+            turn_client=None,
+            turn_origin=None,
+            viewers=None,
+            delegated=False,
+            fork="",
+        ):
+            cron_pkg = types.ModuleType("cron")
+            cron_mod = types.ModuleType("cron.execution_identity")
+            cron_mod.current_cron_execution = lambda: cron_exec
+            gw_pkg = types.ModuleType("gateway")
+            ctx_mod = types.ModuleType("gateway.session_context")
+            env_map = {"HERMES_SESSION_PLATFORM": platform, "HERMES_CRON_SESSION": cron_env}
+            ctx_mod.get_session_env = lambda name, default="": env_map.get(name, default)
+            hc_pkg = types.ModuleType("hermes_cli")
+            ps_mod = types.ModuleType("hermes_cli.plugin_session")
+            ps_mod.in_delegated_child = lambda: delegated
+            ps_mod.fork_origin = lambda: fork
+            ps_mod.turn_origin = lambda: turn_origin
+            ps_mod.session_source = lambda: source
+            ps_mod.turn_client = lambda: turn_client
+            ps_mod.session_viewers = lambda: list(viewers or [])
+            monkeypatch.setitem(sys.modules, "cron", cron_pkg)
+            monkeypatch.setitem(sys.modules, "cron.execution_identity", cron_mod)
+            monkeypatch.setitem(sys.modules, "gateway", gw_pkg)
+            monkeypatch.setitem(sys.modules, "gateway.session_context", ctx_mod)
+            monkeypatch.setitem(sys.modules, "hermes_cli", hc_pkg)
+            monkeypatch.setitem(sys.modules, "hermes_cli.plugin_session", ps_mod)
+
+        # Stub phone as connected so we isolate Desktop checks
+        monkeypatch.setattr(plugin, "_check_phone_connected", lambda serial="": (True, serial or "PHONE1"))
+
+        # 1. Cron run -> refused, state untouched
+        _install_fake_hermes(cron_exec=object(), viewers=[{"kind": "desktop", "name": "hermes-desktop"}])
+        r = json.loads(plugin.phone_request_handover({"reason": "Login"}))
+        assert r["ok"] is False and "cron" in r["error"].lower()
+        assert store.get_device_state("PHONE1")["device"]["mode"] == "agent"
+
+        # 2. Messaging chat (WhatsApp) -> refused
+        _install_fake_hermes(platform="whatsapp", source="", viewers=[])
+        r = json.loads(plugin.phone_request_handover({"reason": "Login"}))
+        assert r["ok"] is False and "whatsapp" in r["error"].lower()
+        assert store.get_device_state("PHONE1")["device"]["mode"] == "agent"
+
+        # 3. No attached Desktop viewer -> refused
+        _install_fake_hermes(platform="local", source="gui", viewers=[])
+        r = json.loads(plugin.phone_request_handover({"reason": "Login"}))
+        assert r["ok"] is False and "connected" in r["error"].lower()
+
+        # 4. Connected Desktop viewer + NO connected phone -> refused
+        _install_fake_hermes(
+            platform="local",
+            source="gui",
+            turn_client={"kind": "desktop", "name": "hermes-desktop"},
+            viewers=[{"kind": "desktop", "name": "hermes-desktop"}],
+        )
+        monkeypatch.setattr(plugin, "_check_phone_connected", lambda serial="": (False, "No authorized Android device is connected via ADB"))
+        r = json.loads(plugin.phone_request_handover({"reason": "Login"}))
+        assert r["ok"] is False and "android device" in r["error"].lower()
+        assert store.get_device_state("PHONE1")["device"]["mode"] == "agent"
+
+        # 5. Connected Desktop viewer + real _check_phone_connected with mocked adb devices -l -> succeeds!
+        monkeypatch.undo()
+        monkeypatch.setattr(plugin, "_store", lambda: store)
+        _install_fake_hermes(
+            platform="local",
+            source="gui",
+            turn_client={"kind": "desktop", "name": "hermes-desktop"},
+            viewers=[{"kind": "desktop", "name": "hermes-desktop"}],
+        )
+        bridge = plugin._load_bridge_module()
+        monkeypatch.setattr(bridge, "find_adb", lambda configured="": "/usr/bin/adb")
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess(
+                args=a[0],
+                returncode=0,
+                stdout="List of devices attached\nPIXEL99 device product:p model:Pixel_9 device:p transport_id:1\n",
+                stderr="",
+            ),
+        )
+        r = json.loads(plugin.phone_request_handover({"reason": "Sign in", "mode": "private"}))
+        assert r["ok"] is True
+        assert r["handover"]["serial"] == "PIXEL99"
+        assert store.get_device_state("PIXEL99")["device"]["mode"] == "private"
+
+
+def test_file_lock_serializes_concurrent_writes_across_separate_module_loads():
+    with tempfile.TemporaryDirectory() as td:
+        lock_file = Path(td) / "lock.json"
+        ho_file = Path(td) / "handovers.json"
+
+        mod_agent = _load_separate_control_state("hermes_test_agent_control_state")
+        mod_dash = _load_separate_control_state("hermes_test_dash_control_state")
+        store_agent = mod_agent.ControlStateStore(lock_path=lock_file, handovers_path=ho_file)
+        store_dash = mod_dash.ControlStateStore(lock_path=lock_file, handovers_path=ho_file)
+
+        errors: list[Exception] = []
+
+        def worker(store, prefix: str):
+            try:
+                for i in range(25):
+                    store.set_mode(f"{prefix}_{i}", "takeover", updated_by="human")
+            except Exception as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker, args=(store_agent, "A"))
+        t2 = threading.Thread(target=worker, args=(store_dash, "B"))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert not errors, f"Concurrent updates raised errors: {errors}"
+        snap = store_agent.lock_snapshot()
+        assert len(snap["devices"]) == 50
+        for i in range(25):
+            assert snap["devices"][f"A_{i}"]["mode"] == "takeover"
+            assert snap["devices"][f"B_{i}"]["mode"] == "takeover"
+
+
+def test_profile_scoped_handovers_isolated_while_lock_is_shared():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        shared_lock = root / "plugin-data" / "hermes-mobile-panel" / "lock.json"
+        prof_a_ho = root / "profiles" / "work" / "plugin-data" / "hermes-mobile-panel" / "handovers.json"
+        prof_b_ho = root / "profiles" / "personal" / "plugin-data" / "hermes-mobile-panel" / "handovers.json"
+
+        store_a = control_state.ControlStateStore(lock_path=shared_lock, handovers_path=prof_a_ho)
+        store_b = control_state.ControlStateStore(lock_path=shared_lock, handovers_path=prof_b_ho)
+
+        ho = store_a.request_handover(
+            serial="DEV_SHARED",
+            session_id="work_sess_42",
+            reason="Secret Work SSO Login",
+            instructions="Approve Okta push for corp account",
+            mode="private",
+            timeout_seconds=180,
+        )
+
+        # Shared lock file MUST contain ONLY minimal device/mode lock data (no reasons/instructions/session_ids)
+        raw_lock = json.loads(shared_lock.read_text(encoding="utf-8"))
+        assert "handovers" not in raw_lock
+        dev_lock = raw_lock["devices"]["DEV_SHARED"]
+        assert dev_lock["mode"] == "private"
+        assert "reason" not in dev_lock
+        assert "instructions" not in dev_lock
+        assert "session_id" not in dev_lock
+        assert "Secret Work SSO" not in shared_lock.read_text(encoding="utf-8")
+        assert "Okta" not in shared_lock.read_text(encoding="utf-8")
+
+        # Profile B observes the Private Mode lock, but sees NONE of Profile A's handover details
+        state_b = store_b.get_device_state("DEV_SHARED")
+        assert state_b["device"]["mode"] == "private"
+        assert state_b["device"]["reason"] == ""
+        assert state_b["activeHandover"] is None
+        assert store_b.get_handover(ho["id"]) is None
+        assert store_b.snapshot()["handovers"] == {}
+
+        # Profile A retains full handover details
+        state_a = store_a.get_device_state("DEV_SHARED")
+        assert state_a["activeHandover"]["reason"] == "Secret Work SSO Login"
+        assert state_a["activeHandover"]["instructions"] == "Approve Okta push for corp account"
+
+
+def test_plugin_yaml_requires_hermes_v1():
+    manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+    assert manifest["requires_hermes"] == ">=1.0.0"

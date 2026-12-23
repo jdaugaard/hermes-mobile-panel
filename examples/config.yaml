@@ -1,25 +1,27 @@
 # Example ~/.hermes/config.yaml snippet for hermes-mobile-panel
 # All options are optional and have sensible defaults.
+# Hermes Settings UI and `hermes plugins settings` persist values under
+# `plugins.entries.hermes-mobile-panel.settings`.
 
 plugins:
-  enabled:
-    - hermes-mobile-panel
-  config:
+  entries:
     hermes-mobile-panel:
-      # Optional absolute path to adb. Leave empty to auto-detect from PATH.
-      adb_path: ""
-      # Optional preferred Android device serial. Leave empty to use the first ready device.
-      default_serial: ""
-      # Optional local path to scrcpy-server-v5.1.
-      # Leave empty to auto-download and SHA-256 verify into ~/.hermes/plugin-data/hermes-mobile-panel/.
-      scrcpy_server_path: ""
-      # Default stream dimensions, frame rate, and H.264 bitrate.
-      max_size: 1280
-      max_fps: 30
-      video_bit_rate: 4000000
-      # Wake the Android display when a live session starts.
-      power_on: true
-      # Turn the physical screen off when the viewing session closes.
-      power_off_on_close: false
-      # Start mirroring with the physical Android display powered off (OLED screen-off mirroring).
-      turn_screen_off: false
+      enabled: true
+      settings:
+        # Optional absolute path to adb. Leave empty to auto-detect from PATH.
+        adb_path: ""
+        # Optional preferred Android device serial. Leave empty to use the first ready device.
+        default_serial: ""
+        # Optional local path to scrcpy-server-v5.1.
+        # Leave empty to auto-download and SHA-256 verify into ~/.hermes/plugin-data/hermes-mobile-panel/.
+        scrcpy_server_path: ""
+        # Default stream dimensions, frame rate, and H.264 bitrate.
+        max_size: 1280
+        max_fps: 30
+        video_bit_rate: 4000000
+        # Wake the Android display when a live session starts.
+        power_on: true
+        # Turn the physical screen off when the viewing session closes.
+        power_off_on_close: false
+        # Start mirroring with the physical Android display powered off (OLED screen-off mirroring).
+        turn_screen_off: false
