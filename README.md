@@ -66,8 +66,17 @@ Install **ADB (Android Platform Tools)**:
 | **Hermes Desktop** | Windows (MSIX / Store & standalone), macOS, Linux | Uses official `@hermes/plugin-sdk` + Chromium WebCodecs. |
 | **Hermes Webapp** | Chrome, Edge, Safari 16.4+, Firefox 130+ | Served automatically from the host over HTTPS/WSS (`VideoDecoder` requires a secure context). |
 | **Android device** | Android 8+ (verified on Android 16 / One UI 8.5) & Emulators | Stock Android, locked bootloader, no root required. USB or TCP ADB debugging enabled. |
+| **iOS device** | Not supported yet | See [iOS Support](#ios-support) below — contributions from iOS 27+ device owners welcome. |
 | **scrcpy server** | `scrcpy-server-v5.1` (Apache-2.0) | Downloaded on demand from official GitHub Releases and verified via pinned SHA-256, or configured via `scrcpy_server_path`. |
 | **Phone Harness** | Optional companion (`>= 0.3.x`) | Not required for manual mirroring/control or APK testing; paired automatically for AI-driven Android tasks. |
+
+### iOS Support
+
+Hermes Mobile Panel is **Android-only** today because it isn't tested on iPhone hardware yet.
+
+If you're interested in contributing iOS support, the target path is **iOS 27+ only** via Apple's CoreDevice / RemoteXPC services (e.g. [`pymobiledevice3`](https://github.com/doronz88/pymobiledevice3)): it runs cross-platform over `usbmuxd` with a no-root userspace tunnel, requires no Xcode or on-device app install, and provides live HEVC video (`displayservice`) plus touch/keyboard input (`universalhidservice`). WebDriverAgent for iOS 16–26 is intentionally out of scope due to Xcode signing/re-signing overhead and lower-quality MJPEG streaming. Note that iOS Simulators do not expose `displayservice` or `universalhidservice`, so development and verification require a real device.
+
+[`DIYgod/pinky`](https://github.com/DIYgod/pinky) (Apache-2.0) has a working implementation and detailed engineering notes in [`docs/notes/ios.md`](https://github.com/DIYgod/pinky/blob/main/docs/notes/ios.md). See [`CONTRIBUTING.md`](./CONTRIBUTING.md#contributing-ios-support) for the contributor checklist and open an issue or PR if you have an iOS 27+ iPhone and want to collaborate on a backend.
 
 ## Installation
 
