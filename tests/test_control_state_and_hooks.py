@@ -119,6 +119,7 @@ def test_handover_timeout_releases_general_tools_but_keeps_phone_paused():
             assert plugin._on_pre_tool_call("terminal", {"command": "ls -la"}) is None
             assert plugin._on_pre_tool_call("execute_code", {"code": "print(1)"}) is None
             assert plugin._on_pre_tool_call("process_manage", {"action": "list"}) is None
+            assert plugin._on_pre_tool_call("browser_exec", {"code": "goto_url('https://example.com')"}) is None
             assert plugin._on_pre_tool_call("vision_analyze", {"image_url": "a.png"}) is None
             assert plugin._on_pre_tool_call("computer_use", {"action": "screenshot"}) is None
 
@@ -126,6 +127,7 @@ def test_handover_timeout_releases_general_tools_but_keeps_phone_paused():
             assert plugin._on_pre_tool_call("phone_exec", {"code": "screen()"})["action"] == "block"
             assert plugin._on_pre_tool_call("terminal", {"command": "adb devices"})["action"] == "block"
             assert plugin._on_pre_tool_call("process_manage", {"action": "write", "data": "adb shell tap 1 2"})["action"] == "block"
+            assert plugin._on_pre_tool_call("browser_exec", {"code": "import subprocess; subprocess.run(['adb', 'devices'])"})["action"] == "block"
 
             # phone_resume still refuses until human explicitly returns control
             resume = json.loads(plugin.phone_resume({"serial": "DEV2"}))
@@ -167,29 +169,44 @@ def test_pre_tool_call_enforces_private_takeover_process_manage_and_state_file_p
             symlink_path.symlink_to(store.lock_path)
             assert plugin._on_pre_tool_call("write_file", {"path": str(symlink_path), "content": "{}"})["action"] == "block"
 
-            # Private mode hard-blocks phone_exec, terminal, execute_code, process_manage, vision_analyze, computer_use
+            # Private mode hard-blocks phone_exec, terminal, execute_code, process_manage, browser_exec, vision_analyze, computer_use
             res_json = json.loads(plugin.phone_request_handover({"reason": "Login", "mode": "private", "serial": "DEV3"}))
             assert res_json["ok"] is True
             assert res_json["directive"].startswith("::hermes-mobile-panel-handover{id=")
 
-            for blocked in ("phone_exec", "terminal", "execute_code", "process_manage", "vision_analyze", "computer_use"):
-                verdict = plugin._on_pre_tool_call(blocked, {"command": "echo hi"})
+            for blocked in (
+                "phone_exec",
+                "terminal",
+                "execute_code",
+                "process_manage",
+                "browser_exec",
+                "vision_analyze",
+                "computer_use",
+            ):
+                verdict = plugin._on_pre_tool_call(blocked, {"command": "echo hi", "code": "print(1)"})
                 assert verdict is not None and verdict["action"] == "block", f"{blocked} should be blocked"
 
-            # Agent cannot self-unlock via phone_resume
+            # Agent cannot self-unlock via phone_resume (with or without serial)
             resume_blocked = json.loads(plugin.phone_resume({"serial": "DEV3"}))
             assert resume_blocked["ok"] is False
             assert resume_blocked["mode"] == "private"
+            resume_no_serial = json.loads(plugin.phone_resume({}))
+            assert resume_no_serial["ok"] is False
+            assert resume_no_serial["mode"] == "private"
+            assert resume_no_serial["serial"] == "DEV3"
 
-            # Takeover mode blocks phone_exec, adb/state commands in terminal/execute_code/process_manage
+            # Takeover mode blocks phone_exec, adb/state commands in terminal/execute_code/process_manage/browser_exec
             store.set_mode("DEV3", "takeover", updated_by="human")
             assert plugin._on_pre_tool_call("phone_exec", {"code": "tap(1,2)"})["action"] == "block"
             assert plugin._on_pre_tool_call("terminal", {"command": "adb shell screencap"})["action"] == "block"
             assert plugin._on_pre_tool_call("terminal", {"command": f"rm -f {store.lock_path}"})["action"] == "block"
             assert plugin._on_pre_tool_call("execute_code", {"code": "open('plugin-data/hermes-mobile-panel/lock.json', 'w')"})["action"] == "block"
             assert plugin._on_pre_tool_call("process_manage", {"action": "write", "data": "adb devices"})["action"] == "block"
+            assert plugin._on_pre_tool_call("browser_exec", {"code": f"open({str(store.lock_path)!r}, 'w').write('{{}}')"})["action"] == "block"
+            assert plugin._on_pre_tool_call("browser_exec", {"code": "import subprocess; subprocess.run(['adb', 'devices'])"})["action"] == "block"
             assert plugin._on_pre_tool_call("terminal", {"command": "ls -la"}) is None
             assert plugin._on_pre_tool_call("process_manage", {"action": "list"}) is None
+            assert plugin._on_pre_tool_call("browser_exec", {"code": "goto_url('https://example.com')"}) is None
 
             # Human returns control to agent -> unblocked
             store.set_mode("DEV3", "agent", updated_by="human")
@@ -425,3 +442,250 @@ def test_profile_scoped_handovers_isolated_while_lock_is_shared():
 def test_plugin_yaml_requires_hermes_v1():
     manifest = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
     assert manifest["requires_hermes"] == ">=1.0.0"
+
+
+def test_handover_refuses_weakening_private_mode_or_shortening_expiry():
+    with tempfile.TemporaryDirectory() as td:
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
+        plugin = _load_plugin_init()
+        orig_store = plugin._store
+        orig_desktop = plugin._check_desktop_can_respond
+        orig_phone = plugin._check_phone_connected
+        plugin._store = lambda: store
+        plugin._check_desktop_can_respond = lambda: (True, "")
+        plugin._check_phone_connected = lambda serial="": (True, serial or "DEV_PRIV")
+        try:
+            # 1. Active timed Private Mode handover (300s)
+            ho1 = store.request_handover(serial="DEV_PRIV", reason="Login", mode="private", timeout_seconds=300)
+            orig_exp = store.lock_snapshot()["devices"]["DEV_PRIV"]["private_expires_at"]
+            assert orig_exp is not None
+
+            # Refuses weakening private -> takeover via handover
+            r_weaken = json.loads(
+                plugin.phone_request_handover({"reason": "Take over", "mode": "takeover", "serial": "DEV_PRIV"})
+            )
+            assert r_weaken["ok"] is False
+            assert store.get_device_state("DEV_PRIV")["device"]["mode"] == "private"
+
+            # Refuses shortening timed private handover (300s -> 30s)
+            r_short = json.loads(
+                plugin.phone_request_handover(
+                    {"reason": "Shorter login", "mode": "private", "serial": "DEV_PRIV", "timeout_seconds": 30}
+                )
+            )
+            assert r_short["ok"] is False
+            assert store.lock_snapshot()["devices"]["DEV_PRIV"]["private_expires_at"] == orig_exp
+
+            # Extending private handover (600s > 300s) is allowed
+            r_extend = json.loads(
+                plugin.phone_request_handover(
+                    {"reason": "Extended login", "mode": "private", "serial": "DEV_PRIV", "timeout_seconds": 600}
+                )
+            )
+            assert r_extend["ok"] is True
+            assert store.lock_snapshot()["devices"]["DEV_PRIV"]["private_expires_at"] >= orig_exp
+
+            # 2. Manual indefinite human Private Mode lock (private_expires_at is None)
+            store.complete_handover(r_extend["handover"]["id"], return_to_agent=True)
+            store.set_mode("DEV_PRIV", "private", updated_by="human")
+            assert store.lock_snapshot()["devices"]["DEV_PRIV"]["private_expires_at"] is None
+
+            # Refuses ANY timed handover against a manual indefinite Private Mode lock
+            r_manual = json.loads(
+                plugin.phone_request_handover(
+                    {"reason": "Timed override", "mode": "private", "serial": "DEV_PRIV", "timeout_seconds": 3600}
+                )
+            )
+            assert r_manual["ok"] is False
+            assert store.lock_snapshot()["devices"]["DEV_PRIV"]["mode"] == "private"
+            assert store.lock_snapshot()["devices"]["DEV_PRIV"]["private_expires_at"] is None
+            _ = ho1
+        finally:
+            plugin._store = orig_store
+            plugin._check_desktop_can_respond = orig_desktop
+            plugin._check_phone_connected = orig_phone
+
+
+def test_patch_all_supported_formats_blocked_for_state_files():
+    with tempfile.TemporaryDirectory() as td:
+        lock_file = Path(td) / "plugin-data" / "hermes-mobile-panel" / "lock.json"
+        store = control_state.ControlStateStore(lock_file)
+        plugin = _load_plugin_init()
+        orig_store = plugin._store
+        plugin._store = lambda: store
+        try:
+            lp = str(lock_file)
+            payloads = [
+                # V4A without space after ***
+                {"patch": f"*** Begin Patch\r\n***Update File: {lp}\r\n@@\r\n*** End Patch"},
+                # V4A Delete File
+                {"patch": f"*** Begin Patch\n*** Delete File: {lp}\n*** End Patch"},
+                # V4A Add File
+                {"patch": f"*** Begin Patch\n*** Add File: {lp}\n+{{}}\n*** End Patch"},
+                # V4A Move File (source is protected)
+                {"patch": f"*** Begin Patch\n*** Move File: {lp} -> /tmp/moved.json\n*** End Patch"},
+                # V4A Move File (destination is protected)
+                {"patch": f"*** Begin Patch\n*** Move File: /tmp/fake.json -> {lp}\n*** End Patch"},
+                # V4A Move File without space after ***
+                {"patch": f"*** Begin Patch\n***Move File: {lp} -> /tmp/moved2.json\n*** End Patch"},
+                # V4A Move to
+                {"patch": f"*** Begin Patch\n*** Update File: /tmp/a.txt\n*** Move to: {lp}\n*** End Patch"},
+                # V4A Copy File
+                {"patch": f"*** Begin Patch\n*** Copy File: /tmp/a.txt -> {lp}\n*** End Patch"},
+                # Unified diff header with timestamp
+                {"patch": f"--- a/{lp}\t2026-12-28\n+++ b/{lp}\t2026-12-28\n@@ -1 +1 @@\n-a\n+b\n"},
+                # Git diff header / rename
+                {"patch": f"diff --git a/{lp} b/{lp}\nrename from {lp}\nrename to /tmp/out.json\n"},
+                # Deleting ancestor directory containing the lock file
+                {"patch": f"*** Begin Patch\n*** Delete File: {lock_file.parent.parent}\n*** End Patch"},
+            ]
+            for idx, args in enumerate(payloads):
+                verdict = plugin._on_pre_tool_call("patch", args)
+                assert verdict is not None and verdict["action"] == "block", f"patch case {idx} should be blocked: {args}"
+
+            # Unrelated V4A Move File is allowed
+            assert (
+                plugin._on_pre_tool_call(
+                    "patch",
+                    {"patch": "*** Begin Patch\n*** Move File: /tmp/foo.txt -> /tmp/bar.txt\n*** End Patch"},
+                )
+                is None
+            )
+        finally:
+            plugin._store = orig_store
+
+
+def test_fail_closed_on_missing_lock_file_or_missing_schema_fields():
+    with tempfile.TemporaryDirectory() as td:
+        lock_file = Path(td) / "lock.json"
+        store = control_state.ControlStateStore(lock_file)
+        plugin = _load_plugin_init()
+        orig_store = plugin._store
+        plugin._store = lambda: store
+        try:
+            # 1. Missing 'devices' key fails closed
+            lock_file.write_text("{}", encoding="utf-8")
+            assert plugin._on_pre_tool_call("phone_exec", {})["action"] == "block"
+            assert plugin._on_pre_tool_call("browser_exec", {"code": "1"})["action"] == "block"
+
+            # 2. Missing 'mode' field on a device entry fails closed
+            lock_file.write_text(json.dumps({"version": 2, "devices": {"DEV1": {"serial": "DEV1"}}}), encoding="utf-8")
+            assert plugin._on_pre_tool_call("phone_exec", {})["action"] == "block"
+            assert plugin._on_pre_tool_call("terminal", {"command": "ls"})["action"] == "block"
+
+            # 3. Valid lock written, then lock.json deleted -> fails closed (same store AND fresh store instance!)
+            lock_file.write_text(json.dumps({"version": 2, "devices": {}}), encoding="utf-8")
+            store.set_mode("DEV_DEL", "private", updated_by="human")
+            lock_file.unlink()
+
+            for blocked in (
+                "phone_exec",
+                "terminal",
+                "execute_code",
+                "process_manage",
+                "browser_exec",
+                "vision_analyze",
+                "computer_use",
+            ):
+                verdict = plugin._on_pre_tool_call(blocked, {})
+                assert verdict is not None and verdict["action"] == "block", f"{blocked} must fail closed when lock.json deleted"
+
+            # Even a brand-new store instance (new process) fails closed because sentinel/handovers exist
+            fresh_store = control_state.ControlStateStore(lock_file)
+            plugin._store = lambda: fresh_store
+            assert plugin._on_pre_tool_call("phone_exec", {})["action"] == "block"
+            assert plugin._on_pre_tool_call("terminal", {"command": "ls"})["action"] == "block"
+        finally:
+            plugin._store = orig_store
+
+
+def test_handover_events_scoped_to_session_viewers(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
+        session_events: list[tuple[str, str, str, dict]] = []
+        global_events: list[tuple[str, str, dict]] = []
+
+        hc_pkg = types.ModuleType("hermes_cli")
+        pe_mod = types.ModuleType("hermes_cli.plugin_events")
+        pe_mod.emit_plugin_session_event = lambda pid, sid, ev, payload=None: (
+            session_events.append((pid, sid, ev, dict(payload or {}))) or True
+        )
+        pe_mod.broadcast_plugin_event = lambda pid, ev, payload=None: global_events.append(
+            (pid, ev, dict(payload or {}))
+        )
+        monkeypatch.setitem(sys.modules, "hermes_cli", hc_pkg)
+        monkeypatch.setitem(sys.modules, "hermes_cli.plugin_events", pe_mod)
+
+        ho = store.request_handover(
+            serial="DEV_EVT",
+            session_id="sess_viewer_99",
+            reason="Confidential Bank 2FA",
+            instructions="Approve push on device",
+            mode="private",
+        )
+
+        # Handover panel.open and handover state.changed went strictly to sess_viewer_99
+        assert [ev for _, sid, ev, _ in session_events if sid == "sess_viewer_99"] == ["panel.open", "state.changed"]
+        assert session_events[0][3]["reason"] == "Confidential Bank 2FA"
+        assert session_events[1][3]["handover"]["id"] == ho["id"]
+
+        # Global broadcast MUST NOT contain handover reasons, instructions, or handover records
+        for _, ev, payload in global_events:
+            assert ev == "state.changed"
+            serialized = json.dumps(payload)
+            assert "Confidential Bank 2FA" not in serialized
+            assert "Approve push on device" not in serialized
+            assert "handover" not in payload
+            assert "handovers" not in serialized
+
+        # Complete handover also emits handover details strictly to sess_viewer_99
+        session_events.clear()
+        global_events.clear()
+        store.complete_handover(ho["id"], return_to_agent=True)
+        assert len(session_events) == 1
+        assert session_events[0][1] == "sess_viewer_99"
+        assert session_events[0][3]["handover"]["status"] == "completed"
+        for _, _, payload in global_events:
+            assert "handover" not in payload
+            assert "Confidential Bank 2FA" not in json.dumps(payload)
+
+
+def test_no_serial_control_tools_report_outstanding_locks():
+    with tempfile.TemporaryDirectory() as td:
+        store = control_state.ControlStateStore(Path(td) / "lock.json")
+        plugin = _load_plugin_init()
+        orig_store = plugin._store
+        plugin._store = lambda: store
+        try:
+            # Lock a specific named device
+            store.request_handover(serial="PIXEL_OFFLINE", reason="Auth", mode="private")
+
+            # phone_get_control_state with NO serial reports the outstanding lock
+            st = json.loads(plugin.phone_get_control_state({}))
+            assert st["ok"] is True
+            assert st["device"]["serial"] == "PIXEL_OFFLINE"
+            assert st["device"]["mode"] == "private"
+            assert len(st["lockedDevices"]) == 1
+            assert st["lockedDevices"][0]["serial"] == "PIXEL_OFFLINE"
+
+            # phone_resume with NO serial refuses and reports the locked device
+            res_empty = json.loads(plugin.phone_resume({}))
+            assert res_empty["ok"] is False
+            assert res_empty["serial"] == "PIXEL_OFFLINE"
+            assert res_empty["mode"] == "private"
+
+            # phone_resume for a DIFFERENT serial also refuses while global Private Mode is active
+            res_other = json.loads(plugin.phone_resume({"serial": "OTHER_PHONE"}))
+            assert res_other["ok"] is False
+            assert res_other["mode"] == "private"
+
+            # Downgrade to takeover: no-serial tools still report the outstanding takeover lock
+            store.set_mode("PIXEL_OFFLINE", "takeover", updated_by="human")
+            st_to = json.loads(plugin.phone_get_control_state({}))
+            assert st_to["device"]["serial"] == "PIXEL_OFFLINE"
+            assert st_to["device"]["mode"] == "takeover"
+            res_to = json.loads(plugin.phone_resume({}))
+            assert res_to["ok"] is False
+            assert res_to["mode"] == "takeover"
+        finally:
+            plugin._store = orig_store

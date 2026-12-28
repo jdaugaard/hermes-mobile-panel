@@ -217,9 +217,25 @@ function modeLabelFor(mode) {
 
 const MODE_PRIORITY = { agent: 0, takeover: 1, private: 2 }
 
+function listLockedDevices(snapshot) {
+  const devices = snapshot?.devices || {}
+  return Object.entries(devices)
+    .filter(([, entry]) => entry && (entry.mode === 'private' || entry.mode === 'takeover'))
+    .map(([serial, entry]) => ({ ...entry, serial: entry.serial || serial }))
+    .sort((a, b) => (MODE_PRIORITY[b.mode] || 0) - (MODE_PRIORITY[a.mode] || 0) || a.serial.localeCompare(b.serial))
+}
+
+function formatDeviceLabel(serial, readyDevices) {
+  if (!serial || serial === '__default__') return 'Default device (__default__)'
+  const online = (readyDevices || []).find(d => d.serial === serial)
+  if (online) return online.model ? `${online.model} (${online.serial})` : online.serial
+  return `${serial} (offline)`
+}
+
 function resolveDeviceControlFromSnapshot(snapshot, serial) {
   const devices = snapshot?.devices || {}
   const handovers = snapshot?.handovers || {}
+  const locked = listLockedDevices(snapshot)
   const devEntry = serial && devices[serial] ? devices[serial] : null
   const defEntry = devices.__default__ || null
   const hid = devEntry?.active_handover_id || defEntry?.active_handover_id || null
@@ -233,8 +249,11 @@ function resolveDeviceControlFromSnapshot(snapshot, serial) {
   const candidates = [devEntry?.mode, defEntry?.mode, activeHandover?.mode].filter(m => m in MODE_PRIORITY)
   const strictestMode =
     candidates.sort((a, b) => (MODE_PRIORITY[b] || 0) - (MODE_PRIORITY[a] || 0))[0] || 'agent'
-  const base = devEntry || defEntry || { active_handover_id: null }
-  return { entry: { ...base, mode: strictestMode }, activeHandover }
+  const globalStrictestMode =
+    [strictestMode, ...locked.map(d => d.mode)].sort((a, b) => (MODE_PRIORITY[b] || 0) - (MODE_PRIORITY[a] || 0))[0] ||
+    'agent'
+  const base = devEntry || defEntry || locked[0] || { active_handover_id: null }
+  return { entry: { ...base, mode: strictestMode }, globalMode: globalStrictestMode, activeHandover, locked }
 }
 
 function submitToChat(sessionId, message) {
@@ -258,6 +277,7 @@ function MobilePanelPane({ ctx }) {
   const [qualityKey, setQualityKey] = useState(() => ctx.storage.get('quality', 'balanced'))
 
   const [controlMode, setControlMode] = useState('agent')
+  const [controlSnapshot, setControlSnapshot] = useState(null)
   const [activeHandover, setActiveHandover] = useState(null)
   const [modeBusy, setModeBusy] = useState(false)
 
@@ -315,11 +335,12 @@ function MobilePanelPane({ ctx }) {
 
   const syncControlSnapshot = useCallback((snapshot, serial) => {
     if (!snapshot) return
-    const { entry, activeHandover: ho } = resolveDeviceControlFromSnapshot(snapshot, serial)
+    setControlSnapshot(snapshot)
+    const { entry, globalMode, activeHandover: ho } = resolveDeviceControlFromSnapshot(snapshot, serial)
     const mode = entry?.mode || 'agent'
     setControlMode(mode)
     setActiveHandover(ho && ho.status === 'pending' ? ho : null)
-    publishSharedStatus({ mode, pendingHandover: Boolean(ho && ho.status === 'pending') })
+    publishSharedStatus({ mode: globalMode || mode, pendingHandover: Boolean(ho && ho.status === 'pending') })
   }, [])
 
   const updateConnState = useCallback(next => {
@@ -409,9 +430,11 @@ function MobilePanelPane({ ctx }) {
       const data = await ctx.rest('/status', { timeoutMs: 10000 })
       setStatusData(data)
       const readyDevices = (data.devices || []).filter(d => d.state === 'device')
+      const lockedDevices = data.controlState ? listLockedDevices(data.controlState) : []
       let resolvedSerial = selectedSerialRef.current
+      const isCurrentlyLockedTarget = lockedDevices.some(d => d.serial === resolvedSerial)
       if (readyDevices.length > 0) {
-        if (!resolvedSerial || !readyDevices.some(d => d.serial === resolvedSerial)) {
+        if (!resolvedSerial || (!readyDevices.some(d => d.serial === resolvedSerial) && !isCurrentlyLockedTarget)) {
           resolvedSerial =
             data.defaultSerial && readyDevices.some(d => d.serial === data.defaultSerial)
               ? data.defaultSerial
@@ -419,6 +442,10 @@ function MobilePanelPane({ ctx }) {
           setSelectedSerial(resolvedSerial)
           ctx.storage.set('selectedSerial', resolvedSerial)
         }
+      } else if (lockedDevices.length > 0 && !isCurrentlyLockedTarget) {
+        resolvedSerial = lockedDevices[0].serial
+        setSelectedSerial(resolvedSerial)
+        ctx.storage.set('selectedSerial', resolvedSerial)
       }
       if (data.controlState) {
         syncControlSnapshot(data.controlState, resolvedSerial)
@@ -756,12 +783,18 @@ function MobilePanelPane({ ctx }) {
   connectRef.current = connect
 
   const switchMode = useCallback(
-    async nextMode => {
+    async (nextMode, targetSerialOverride, options = {}) => {
       setModeBusy(true)
+      const targetSerial =
+        targetSerialOverride !== undefined ? targetSerialOverride : selectedSerialRef.current
       try {
         const res = await ctx.rest('/mode', {
           method: 'POST',
-          body: { serial: selectedSerialRef.current, mode: nextMode }
+          body: {
+            serial: targetSerial,
+            mode: nextMode,
+            releaseAll: Boolean(options?.releaseAll)
+          }
         })
         if (res?.snapshot) {
           syncControlSnapshot(res.snapshot, selectedSerialRef.current)
@@ -1094,6 +1127,11 @@ function MobilePanelPane({ ctx }) {
 
   const readyDevices = (statusData?.devices || []).filter(d => d.state === 'device')
   const hasDevice = readyDevices.length > 0
+  const lockedDevices = listLockedDevices(controlSnapshot)
+  const extraLockedDevices = lockedDevices.filter(
+    ld => !readyDevices.some(d => d.serial === ld.serial)
+  )
+  const hasSelectableDevices = readyDevices.length > 0 || extraLockedDevices.length > 0
   const aspectStyle =
     deviceInfo.width > 0 && deviceInfo.height > 0 ? `${deviceInfo.width} / ${deviceInfo.height}` : '9 / 19.5'
 
@@ -1333,25 +1371,38 @@ function MobilePanelPane({ ctx }) {
           jsx('select', {
             'aria-label': 'Android device',
             value: selectedSerial,
-            disabled: connState === 'connecting' || readyDevices.length === 0,
+            disabled: connState === 'connecting' || !hasSelectableDevices,
             onChange: e => {
               const next = e.target.value
               setSelectedSerial(next)
               ctx.storage.set('selectedSerial', next)
-              if (connState === 'live') void connect(next, qualityKey)
+              if (controlSnapshot) syncControlSnapshot(controlSnapshot, next)
+              const isReady = readyDevices.some(d => d.serial === next)
+              if (connState === 'live' && isReady) void connect(next, qualityKey)
             },
             className:
               'min-w-0 flex-1 rounded border border-(--ui-stroke-secondary) bg-transparent px-1.5 py-0.5 text-[11px] text-foreground focus:outline-none',
-            children:
-              readyDevices.length === 0
-                ? jsx('option', { value: '', children: statusLoading ? 'Scanning ADB…' : 'No ready device' })
-                : readyDevices.map(d =>
+            children: !hasSelectableDevices
+              ? jsx('option', { value: '', children: statusLoading ? 'Scanning ADB…' : 'No ready device' })
+              : [
+                  ...readyDevices.map(d =>
                     jsx(
                       'option',
                       { value: d.serial, children: d.model ? `${d.model} (${d.serial})` : d.serial },
                       d.serial
                     )
+                  ),
+                  ...extraLockedDevices.map(ld =>
+                    jsx(
+                      'option',
+                      {
+                        value: ld.serial,
+                        children: `${formatDeviceLabel(ld.serial, readyDevices)} · ${modeLabelFor(ld.mode)}`
+                      },
+                      `locked:${ld.serial}`
+                    )
                   )
+                ]
           }),
           jsx('select', {
             'aria-label': 'Stream quality',
@@ -1400,6 +1451,73 @@ function MobilePanelPane({ ctx }) {
         ]
       }),
 
+      // Active locks list (surfaces EVERY locked device, including offline and __default__ locks)
+      lockedDevices.length > 0 &&
+        jsxs('div', {
+          className:
+            'flex flex-col gap-1 border-b border-(--ui-stroke-secondary) bg-(--ui-surface-secondary,transparent) px-3 py-1.5 text-[11px]',
+          children: [
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2',
+              children: [
+                jsx('span', {
+                  className: 'text-[10px] font-medium text-foreground',
+                  children: `Active Locks (${lockedDevices.length})`
+                }),
+                lockedDevices.length > 1 &&
+                  jsx(Button, {
+                    size: 'sm',
+                    variant: 'ghost',
+                    disabled: modeBusy,
+                    className: 'h-5 px-1.5 text-[10px]',
+                    onClick: () => {
+                      haptic('tap')
+                      void switchMode('agent', '', { releaseAll: true })
+                    },
+                    children: 'Release all'
+                  })
+              ]
+            }),
+            ...lockedDevices.map(ld =>
+              jsxs(
+                'div',
+                {
+                  className: 'flex items-center justify-between gap-2 text-[10px]',
+                  children: [
+                    jsxs('div', {
+                      className: 'flex min-w-0 items-center gap-1.5',
+                      children: [
+                        jsx(Badge, {
+                          variant: ld.mode === 'private' ? 'default' : 'secondary',
+                          className: 'shrink-0 px-1 py-0 text-[9px]',
+                          children: ld.mode === 'private' ? '🔒 Private' : '✋ Takeover'
+                        }),
+                        jsx('span', {
+                          className: 'truncate text-(--ui-text-tertiary)',
+                          title: ld.serial,
+                          children: formatDeviceLabel(ld.serial, readyDevices)
+                        })
+                      ]
+                    }),
+                    jsx(Button, {
+                      size: 'sm',
+                      variant: 'outline',
+                      disabled: modeBusy,
+                      className: 'h-5 shrink-0 px-1.5 text-[10px]',
+                      onClick: () => {
+                        haptic('tap')
+                        void switchMode('agent', ld.serial)
+                      },
+                      children: 'Release'
+                    })
+                  ]
+                },
+                `lock-row:${ld.serial}`
+              )
+            )
+          ]
+        }),
+
       // Private / Takeover / Active Handover banner
       (controlMode !== 'agent' || activeHandover) &&
         jsxs('div', {
@@ -1425,7 +1543,7 @@ function MobilePanelPane({ ctx }) {
               children: activeHandover?.reason
                 ? activeHandover.reason
                 : controlMode === 'private'
-                  ? 'Agent phone input, screenshots, accessibility reads, and shell/code execution are blocked. Keyboard input is isolated from chat. Android secure screens render black by design — use the physical device if needed.'
+                  ? 'Agent phone input, screenshots, accessibility reads, browser Python execution, and shell/code execution are blocked. Keyboard input is isolated from chat. Android secure screens render black by design — use the physical device if needed.'
                   : 'Agent phone control is paused while you operate the device manually.'
             }),
             jsxs('div', {
@@ -1450,7 +1568,7 @@ function MobilePanelPane({ ctx }) {
                       className: 'h-6 px-2 text-[10px]',
                       onClick: () => {
                         haptic('tap')
-                        void switchMode('agent')
+                        void switchMode('agent', selectedSerialRef.current || lockedDevices[0]?.serial || '')
                       },
                       children: 'Return control to Hermes'
                     }),
@@ -1980,6 +2098,8 @@ function HandoverCard({ ctx, handoverId, sessionId }) {
         setHandover(payload.handover)
       } else if (payload?.state?.handovers?.[handoverId]) {
         setHandover(payload.state.handovers[handoverId])
+      } else if (payload?.lockState) {
+        void load()
       }
     }
     stateEventListeners.add(onState)

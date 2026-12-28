@@ -178,6 +178,7 @@ async def get_status():
         "defaultSerial": str(cfg.get("default_serial") or ""),
         "activeSerials": list(_active_streams.keys()),
         "controlState": control_snapshot,
+        "lockedDevices": _store.locked_devices(control_snapshot),
         "defaults": {
             "maxSize": int(cfg.get("max_size", 1280)),
             "maxFps": int(cfg.get("max_fps", 30)),
@@ -232,16 +233,28 @@ async def set_control_mode(request: Request):
     mode = str(body.get("mode") or "").strip().lower()
     serial = str(body.get("serial") or "").strip()
     reason = str(body.get("reason") or "").strip()
+    release_all = bool(body.get("releaseAll", False))
     if mode not in _state_mod.VALID_MODES:
         raise HTTPException(400, f"Invalid mode {mode!r}; expected agent, takeover, or private")
 
     try:
+        if release_all and mode == "agent":
+            res = _store.release_all_locks(updated_by="human", note=reason)
+            snap = res["snapshot"]
+            return {
+                "ok": True,
+                "released": res["released"],
+                "device": {"serial": "__all__", "mode": "agent"},
+                "snapshot": snap,
+                "lockedDevices": _store.locked_devices(snap),
+            }
+
         # If human explicitly returns to agent mode, also clear any pending handover on that device
         if mode == "agent":
             snap = _store.snapshot()
             key = serial or "__default__"
             for hid, h in list(snap.get("handovers", {}).items()):
-                if h.get("status") in ("pending", "timed_out") and h.get("serial") in (key, "__default__", serial):
+                if h.get("status") in ("pending", "timed_out") and h.get("serial") in (key, serial):
                     try:
                         _store.complete_handover(hid, note="Returned to Agent mode by user", return_to_agent=True)
                     except KeyError:
@@ -253,7 +266,13 @@ async def set_control_mode(request: Request):
             reason=reason,
             clear_handover=(mode == "agent"),
         )
-        return {"ok": True, "device": entry, "snapshot": _store.snapshot()}
+        snap = _store.snapshot()
+        return {
+            "ok": True,
+            "device": entry,
+            "snapshot": snap,
+            "lockedDevices": _store.locked_devices(snap),
+        }
     except _state_mod.ControlStateError as exc:
         raise HTTPException(500, str(exc)) from exc
 

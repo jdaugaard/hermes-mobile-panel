@@ -177,3 +177,42 @@ def test_plugin_reads_saved_entries_settings_with_precedence(monkeypatch):
         assert body["defaults"]["videoBitRate"] == 8_000_000
         assert body["defaults"]["turnScreenOff"] is True
         assert api._plugin_config()["default_serial"] == "SAVED_SERIAL"
+
+
+def test_offline_and_default_locked_devices_visible_and_releasable(monkeypatch):
+    with tempfile.TemporaryDirectory() as td:
+        client, store, _ = _make_test_app(monkeypatch, Path(td))
+
+        # Lock an offline device (not in fake_list_devices) AND __default__
+        store.set_mode("OFFLINE_PHONE", "private", updated_by="human")
+        store.set_mode("__default__", "takeover", updated_by="human")
+
+        # GET /status surfaces BOTH locked devices even though only TESTDEV001 is online
+        r_status = client.get("/api/plugins/hermes-mobile-panel/status")
+        assert r_status.status_code == 200
+        locked = r_status.json()["lockedDevices"]
+        assert [(d["serial"], d["mode"]) for d in locked] == [
+            ("OFFLINE_PHONE", "private"),
+            ("__default__", "takeover"),
+        ]
+
+        # Releasing the offline device directly succeeds
+        r_rel_offline = client.post(
+            "/api/plugins/hermes-mobile-panel/mode",
+            json={"serial": "OFFLINE_PHONE", "mode": "agent"},
+        )
+        assert r_rel_offline.status_code == 200
+        assert [(d["serial"], d["mode"]) for d in r_rel_offline.json()["lockedDevices"]] == [
+            ("__default__", "takeover"),
+        ]
+
+        # Releasing __default__ via releaseAll clears all remaining locks
+        store.set_mode("OFFLINE_TWO", "private", updated_by="human")
+        r_rel_all = client.post(
+            "/api/plugins/hermes-mobile-panel/mode",
+            json={"mode": "agent", "releaseAll": True},
+        )
+        assert r_rel_all.status_code == 200
+        assert r_rel_all.json()["lockedDevices"] == []
+        assert set(r_rel_all.json()["released"]) == {"__default__", "OFFLINE_TWO"}
+        assert store.locked_devices(store.snapshot()) == []

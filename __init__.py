@@ -1,23 +1,30 @@
 """Hermes Mobile Panel — agent tools, Private Mode enforcement hook, and skill registration.
 
 Security boundary (honest documentation):
-- Always blocked by ``_on_pre_tool_call``: ``write_file`` and ``patch`` targeting
-  this plugin's own state/lock directory (``plugin-data/hermes-mobile-panel/``).
-- While any device is in ``private`` mode — or if the control lock file cannot be
-  read/parsed (fail-closed) — ``_on_pre_tool_call`` hard-blocks:
-  ``phone_exec``, ``terminal``, ``execute_code``, ``process_manage``,
-  ``vision_analyze``, and ``computer_use`` (in addition to state-file writes).
+- Always blocked by ``_on_pre_tool_call``: ``write_file`` and ``patch`` (find-and-replace,
+  V4A Update/Add/Delete/Move/Copy including optional whitespace after ``***``, and
+  unified/git diff headers) targeting this plugin's own state/lock directory
+  (``plugin-data/hermes-mobile-panel/``).
+- While any device is in ``private`` mode — or if the control lock file is
+  unreadable, corrupt, schema-invalid, or missing unexpectedly (fail-closed) —
+  ``_on_pre_tool_call`` hard-blocks: ``phone_exec``, ``terminal``,
+  ``execute_code``, ``process_manage``, ``browser_exec``, ``vision_analyze``,
+  and ``computer_use`` (in addition to state-file writes).
 - While any device is in ``takeover`` mode (including after a Private Mode
   handover times out), ``_on_pre_tool_call`` blocks ``phone_exec`` and any
-  ``terminal`` / ``execute_code`` / ``process_manage`` invocation referencing
-  ``adb``, ``scrcpy``, ``phone_harness``, ports ``5037``/``27183``, ``app_process``,
-  or this plugin's state/lock files.
+  ``terminal`` / ``execute_code`` / ``process_manage`` / ``browser_exec``
+  invocation referencing ``adb``, ``scrcpy``, ``phone_harness``, ports
+  ``5037``/``27183``, ``app_process``, or this plugin's state/lock files.
 - ``phone_request_handover`` refuses when no interactive Hermes Desktop/Webapp
   client can respond (e.g. cron/scheduled runs, messaging chats, CLI/TUI, or
-  detached sessions) or when no authorized Android device is connected via ADB.
+  detached sessions), when no authorized Android device is connected via ADB,
+  or when the request would weaken an active Private Mode lock or shorten its
+  expiry.
+- Handover events are scoped strictly to the owning session's viewers via
+  ``emit_plugin_session_event``.
 - The agent CANNOT unlock a human-held ``private`` or ``takeover`` lock through
-  ``phone_resume``; only an explicit human action via Hermes Desktop / REST can
-  transition control back to ``agent``.
+  ``phone_resume``; calling ``phone_get_control_state`` or ``phone_resume``
+  without a serial reports any outstanding locked device.
 """
 
 from __future__ import annotations
@@ -43,12 +50,13 @@ _BRIDGE_PATH = _PLUGIN_DIR / "dashboard" / "scrcpy_bridge.py"
 _SKILL_PATH = _PLUGIN_DIR / "skills" / PLUGIN_ID / "SKILL.md"
 
 # Tools hard-blocked across the Hermes tool boundary while Private Mode is active
-# (and when the control lock file is unreadable/corrupt — fail-closed).
+# (and when the control lock file is unreadable/corrupt/missing unexpectedly — fail-closed).
 PRIVATE_MODE_BLOCKED_TOOLS = frozenset({
     "phone_exec",
     "terminal",
     "execute_code",
     "process_manage",
+    "browser_exec",
     "vision_analyze",
     "computer_use",
 })
@@ -59,11 +67,12 @@ _STATE_WRITE_TOOLS = frozenset({
     "patch",
 })
 
-# Shell/code/process tools filtered during Takeover Mode.
+# Shell/code/process/Python-exec tools filtered during Takeover Mode.
 _TAKEOVER_SHELL_TOOLS = frozenset({
     "terminal",
     "execute_code",
     "process_manage",
+    "browser_exec",
 })
 
 # Pattern blocking indirect ADB/scrcpy access while in Takeover Mode.
@@ -79,9 +88,30 @@ _STATE_SHELL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# V4A & unified diff file-header patterns for `patch`.
-_PATCH_FILE_RE = re.compile(
-    r"^(?:\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*|\*\*\*\s+Move\s+to:\s*|\+\+\+\s+(?:b/)?|---\s+(?:a/)?)(.+?)\s*$",
+# All supported V4A + unified/git diff header patterns for `patch`.
+# Mirrors tools/builtin/files/v4a.py leniency (`***` followed by zero or more spaces, CRLF-tolerant).
+_V4A_SINGLE_RE = re.compile(
+    r"^\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_V4A_MOVE_RE = re.compile(
+    r"^\*\*\*\s*(?:Move|Copy)\s+File:\s*(.+?)\s*->\s*(.+?)\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_V4A_MOVE_TO_RE = re.compile(
+    r"^\*\*\*\s*Move\s+to:\s*(.+?)\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_UNIFIED_HEADER_RE = re.compile(
+    r"^(?:\+\+\+|---)\s+(?:[ab]/)?(.+?)(?:\t.*)?\s*$",
+    re.MULTILINE,
+)
+_GIT_DIFF_RE = re.compile(
+    r"^diff\s+--git\s+(?:a/)?(.+?)\s+(?:b/)?(.+?)\s*$",
+    re.MULTILINE,
+)
+_GIT_RENAME_RE = re.compile(
+    r"^(?:rename|copy)\s+(?:from|to)\s+(.+?)\s*$",
     re.MULTILINE,
 )
 
@@ -123,7 +153,35 @@ def _store():
     return _load_state_module().DEFAULT_STORE
 
 
-def _broadcast(event: str, payload: dict[str, Any]) -> None:
+def _resolve_current_session_id(kwargs: Optional[dict[str, Any]] = None) -> str:
+    kw = kwargs or {}
+    platform = _session_env("HERMES_SESSION_PLATFORM", "").strip().lower()
+    return str(
+        (_session_env("HERMES_SESSION_CHAT_ID", "") if platform == "local" else "")
+        or kw.get("session_id")
+        or _session_env("HERMES_UI_SESSION_ID", "")
+        or _session_env("HERMES_SESSION_ID", "")
+        or ""
+    ).strip()
+
+
+def _emit_to_current_session_or_broadcast(
+    event: str,
+    payload: dict[str, Any],
+    *,
+    session_id: str = "",
+    allow_global_fallback: bool = True,
+) -> None:
+    if session_id:
+        try:
+            from hermes_cli.plugin_events import emit_plugin_session_event
+            emit_plugin_session_event(PLUGIN_ID, session_id, event, payload)
+            return
+        except Exception:
+            if not allow_global_fallback:
+                return
+    if not allow_global_fallback:
+        return
     try:
         from hermes_cli.plugin_events import broadcast_plugin_event
         broadcast_plugin_event(PLUGIN_ID, event, payload)
@@ -176,21 +234,54 @@ def _agent_base_dirs() -> tuple[Path, ...]:
     return tuple(bases)
 
 
-def _extract_file_targets(tool_name: str, args: Optional[dict[str, Any]]) -> list[str]:
+def _clean_patch_path(raw: str) -> str:
+    cleaned = raw.strip().strip('"').strip("'")
+    if cleaned.startswith(("a/", "b/")) and len(cleaned) > 2:
+        # Preserve original alongside stripped in caller when needed
+        return cleaned
+    return cleaned
+
+
+def _extract_file_targets(tool_name: str, args: Optional[dict[str, Any]]) -> list[tuple[str, bool]]:
+    """Return `(path_str, is_destructive_dir_op)` targets from `write_file`/`patch` args."""
     if not isinstance(args, dict):
         return []
-    targets: list[str] = []
-    for key in ("path", "file_path", "target_path", "destination", "dest"):
+    targets: list[tuple[str, bool]] = []
+    for key in ("path", "file_path", "target_path", "destination", "dest", "old_path", "new_path"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
-            targets.append(val.strip())
+            targets.append((val.strip(), False))
     if tool_name == "patch":
         patch_text = args.get("patch")
         if isinstance(patch_text, str) and patch_text:
-            for match in _PATCH_FILE_RE.finditer(patch_text):
+            normalized = patch_text.replace("\r\n", "\n").replace("\r", "\n")
+            for match in _V4A_SINGLE_RE.finditer(normalized):
+                raw = match.group(1).strip().strip('"').strip("'")
+                is_delete = "delete" in match.group(0).lower()
+                if raw and raw != "/dev/null":
+                    targets.append((raw, is_delete))
+            for match in _V4A_MOVE_RE.finditer(normalized):
+                for grp in (match.group(1), match.group(2)):
+                    raw = grp.strip().strip('"').strip("'")
+                    if raw and raw != "/dev/null":
+                        targets.append((raw, True))
+            for match in _V4A_MOVE_TO_RE.finditer(normalized):
                 raw = match.group(1).strip().strip('"').strip("'")
                 if raw and raw != "/dev/null":
-                    targets.append(raw)
+                    targets.append((raw, True))
+            for match in _UNIFIED_HEADER_RE.finditer(normalized):
+                raw = match.group(1).strip().strip('"').strip("'")
+                if raw and raw != "/dev/null":
+                    targets.append((raw, False))
+            for match in _GIT_DIFF_RE.finditer(normalized):
+                for grp in (match.group(1), match.group(2)):
+                    raw = grp.strip().strip('"').strip("'")
+                    if raw and raw != "/dev/null":
+                        targets.append((raw, True))
+            for match in _GIT_RENAME_RE.finditer(normalized):
+                raw = match.group(1).strip().strip('"').strip("'")
+                if raw and raw != "/dev/null":
+                    targets.append((raw, True))
     return targets
 
 
@@ -198,6 +289,8 @@ def _path_is_protected(
     raw_path: str,
     protected_dirs: tuple[Path, ...],
     protected_files: tuple[Path, ...],
+    *,
+    block_ancestors: bool = False,
 ) -> bool:
     if not raw_path:
         return False
@@ -207,7 +300,7 @@ def _path_is_protected(
         if parts_lower[idx] == "plugin-data" and parts_lower[idx + 1] == PLUGIN_ID:
             return True
 
-    expanded = Path(os.path.expanduser(raw_path))
+    expanded = Path(os.path.expanduser(os.path.expandvars(raw_path)))
     candidates: list[Path] = []
     if expanded.is_absolute():
         candidates.append(expanded)
@@ -245,6 +338,8 @@ def _path_is_protected(
             for d in norm_dirs:
                 if d in v.parents:
                     return True
+                if block_ancestors and v in d.parents:
+                    return True
     return False
 
 
@@ -256,8 +351,13 @@ def _targets_plugin_state_files(
 ) -> bool:
     if tool_name not in _STATE_WRITE_TOOLS:
         return False
-    for target in _extract_file_targets(tool_name, args):
-        if _path_is_protected(target, protected_dirs, protected_files):
+    for target, is_destructive_dir_op in _extract_file_targets(tool_name, args):
+        if _path_is_protected(
+            target,
+            protected_dirs,
+            protected_files,
+            block_ancestors=is_destructive_dir_op,
+        ):
             return True
     return False
 
@@ -502,7 +602,7 @@ def _on_pre_tool_call(
             ),
         }
 
-    # Fail closed if the shared lock file exists and cannot be read or validated.
+    # Fail closed if the shared lock file cannot be read, validated, or went missing unexpectedly.
     try:
         lock_snap = store.lock_snapshot()
     except Exception as exc:
@@ -525,8 +625,8 @@ def _on_pre_tool_call(
                 "message": (
                     f"Blocked '{tool_name}': Android device is locked in Private Mode. "
                     "Agent input, screenshots, accessibility reads, background process control, "
-                    "and shell/code execution are disabled until the user completes or cancels "
-                    "the handover in Hermes Desktop (or the handover times out)."
+                    "browser Python execution, and shell/code execution are disabled until the user "
+                    "completes or cancels the handover in Hermes Desktop (or the handover times out)."
                 ),
             }
         return None
@@ -563,16 +663,18 @@ def _on_pre_tool_call(
 
 
 def phone_view_open(args: dict[str, Any], **kwargs) -> str:
-    _ = kwargs
     serial = str((args or {}).get("serial") or "").strip()
     reason = str((args or {}).get("reason") or "").strip()
-    _broadcast(
+    sid = _resolve_current_session_id(kwargs)
+    _emit_to_current_session_or_broadcast(
         "panel.open",
         {
             "serial": serial,
             "autoConnect": True,
             "reason": reason[:300],
         },
+        session_id=sid,
+        allow_global_fallback=not bool(reason),
     )
     return _json_result({
         "ok": True,
@@ -583,9 +685,14 @@ def phone_view_open(args: dict[str, Any], **kwargs) -> str:
 
 
 def phone_view_close(args: dict[str, Any], **kwargs) -> str:
-    _ = kwargs
     serial = str((args or {}).get("serial") or "").strip()
-    _broadcast("panel.close", {"serial": serial})
+    sid = _resolve_current_session_id(kwargs)
+    _emit_to_current_session_or_broadcast(
+        "panel.close",
+        {"serial": serial},
+        session_id=sid,
+        allow_global_fallback=True,
+    )
     return _json_result({
         "ok": True,
         "action": "panel.close",
@@ -624,12 +731,7 @@ def phone_request_handover(args: dict[str, Any], **kwargs) -> str:
         return _json_result({"ok": False, "error": phone_or_err})
     resolved_serial = phone_or_err
 
-    session_id = str(
-        kwargs.get("session_id")
-        or _session_env("HERMES_UI_SESSION_ID", "")
-        or _session_env("HERMES_SESSION_ID", "")
-        or ""
-    ).strip()
+    session_id = _resolve_current_session_id(kwargs)
 
     try:
         handover = _store().request_handover(
@@ -640,7 +742,7 @@ def phone_request_handover(args: dict[str, Any], **kwargs) -> str:
             mode=mode,
             timeout_seconds=timeout_s,
         )
-    except (ValueError, RuntimeError) as exc:
+    except (PermissionError, ValueError, RuntimeError) as exc:
         return _json_result({"ok": False, "error": str(exc)})
 
     directive = f'::hermes-mobile-panel-handover{{id="{handover["id"]}"}}'
@@ -692,19 +794,30 @@ def phone_resume(args: dict[str, Any], **kwargs) -> str:
     except Exception as exc:
         return _json_result({"ok": False, "error": str(exc)})
     mode = state["device"]["mode"]
-    if mode != "agent":
+    locked = state.get("lockedDevices") or []
+    any_private = state.get("anyPrivate")
+
+    # Refuse resume if the target device is locked, if any device is in global Private Mode,
+    # or if no serial was specified and any device holds an outstanding lock.
+    if mode != "agent" or any_private is not None or (not serial and locked):
+        blocking = any_private or (state["device"] if mode != "agent" else locked[0])
+        blocking_mode = blocking["mode"]
+        blocking_serial = blocking["serial"]
         return _json_result({
             "ok": False,
-            "mode": mode,
+            "mode": blocking_mode,
+            "serial": blocking_serial,
             "activeHandover": state.get("activeHandover"),
+            "lockedDevices": locked,
             "error": (
-                f"Cannot resume: device is still in '{mode}' mode. Only the user can "
-                "release Private/Takeover mode from Hermes Desktop."
+                f"Cannot resume: device '{blocking_serial}' is still in '{blocking_mode}' mode. "
+                "Only the user can release Private/Takeover mode from Hermes Desktop."
             ),
         })
     return _json_result({
         "ok": True,
         "mode": "agent",
+        "lockedDevices": [],
         "message": "Control is in agent mode; safe to continue operating the device.",
     })
 
@@ -747,7 +860,7 @@ _TOOL_DEFS = [
         "phone_get_control_state",
         {
             "name": "phone_get_control_state",
-            "description": "Check the Android device's current control mode (agent, takeover, or private) and any active human handover request.",
+            "description": "Check the Android device's current control mode (agent, takeover, or private), any outstanding locked devices, and any active human handover request.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -9,19 +9,25 @@ Storage split (multi-profile isolation):
   holds handover reasons, instructions, session IDs, notes, and active handover
   IDs strictly inside the active profile.
 
-Concurrency & fail-closed invariants:
+Concurrency, event scoping & fail-closed invariants:
 - Every read and read-modify-write acquires a cross-thread and cross-process
   file lock (sibling `.lock` file using `fcntl.flock` / `msvcrt.locking`) so
   agent-side (`__init__.py`), dashboard (`dashboard/plugin_api.py`), and any
   other worker processes cannot overwrite each other's updates.
-- Corrupt or unreadable state files raise `ControlStateError` instead of
-  silently falling back to `"agent"` mode, so callers fail closed.
+- Corrupt, unreadable, schema-invalid, or unexpectedly missing lock files raise
+  `ControlStateError` instead of silently falling back to `"agent"` mode, so
+  callers fail closed.
 - Modes are strictly one of: `"agent"`, `"takeover"`, `"private"`.
 - Expiration of an agent-initiated `"private"` handover downgrades the device
   lock from `"private"` to `"takeover"` — releasing general tools while keeping
   phone control paused. Control NEVER automatically returns to `"agent"`.
+- New agent handover requests cannot weaken an active `"private"` lock or
+  shorten its expiry (including replacing an indefinite human Private Mode lock
+  with a timed handover).
 - Only an explicit human action (Desktop/Webapp UI / authenticated REST) may
   transition a device out of `"private"` or `"takeover"` back to `"agent"`.
+- Handover events carrying reasons/instructions/handovers are emitted strictly
+  to the owning session's viewers (`emit_plugin_session_event`), never globally.
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ from typing import Any, Iterator, Optional
 PLUGIN_ID = "hermes-mobile-panel"
 VALID_MODES = frozenset({"agent", "takeover", "private"})
 VALID_HANDOVER_MODES = frozenset({"takeover", "private"})
+_MODE_PRIORITY = {"agent": 0, "takeover": 1, "private": 2}
 DEFAULT_HANDOVER_TIMEOUT_S = 300
 MIN_HANDOVER_TIMEOUT_S = 30
 MAX_HANDOVER_TIMEOUT_S = 3600
@@ -64,7 +71,7 @@ _HELD_LOCKS = threading.local()
 
 
 class ControlStateError(RuntimeError):
-    """Raised when a control-state or handover file exists but cannot be read or validated."""
+    """Raised when a control-state or handover file is missing unexpectedly, unreadable, or invalid."""
 
 
 def default_hermes_root() -> Path:
@@ -142,6 +149,10 @@ def load_plugin_settings() -> dict[str, Any]:
     return settings
 
 
+def _lock_sentinel_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.lock")
+
+
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
     """Serialize access to `path` across threads, separate module loads, and processes.
@@ -150,7 +161,7 @@ def _file_lock(path: Path) -> Iterator[None]:
     the locked inode. Re-entrant on the same thread; mutually exclusive across
     different threads (even across separate `importlib` module copies) and processes.
     """
-    lock_path = path.with_name(f".{path.name}.lock")
+    lock_path = _lock_sentinel_path(path)
     lock_key = str(lock_path.resolve(strict=False))
 
     held: dict[str, int] = getattr(_HELD_LOCKS, "counts", None)
@@ -229,10 +240,31 @@ def _now() -> float:
     return time.time()
 
 
-def _broadcast(event: str, payload: dict[str, Any]) -> None:
+def _emit_session_event(session_id: str, event: str, payload: dict[str, Any]) -> bool:
+    """Emit a plugin event strictly to the viewers of `session_id`."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    try:
+        from hermes_cli.plugin_events import emit_plugin_session_event
+        return bool(emit_plugin_session_event(PLUGIN_ID, sid, event, payload))
+    except Exception:
+        return False
+
+
+def _broadcast_lock_state(serial: str, mode: str, lock_data: dict[str, Any]) -> None:
+    """Emit a profile-neutral lock notification containing ONLY device/mode lock data."""
     try:
         from hermes_cli.plugin_events import broadcast_plugin_event
-        broadcast_plugin_event(PLUGIN_ID, event, payload)
+        broadcast_plugin_event(
+            PLUGIN_ID,
+            "state.changed",
+            {
+                "serial": serial,
+                "mode": mode,
+                "lockState": copy.deepcopy(lock_data),
+            },
+        )
     except Exception:
         # Outside a running Desktop/serve gateway (CLI, unit tests), broadcasting is a no-op.
         pass
@@ -285,7 +317,9 @@ def _write_json_unlocked(path: Path, data: dict[str, Any]) -> None:
 def _normalize_lock_entry(serial: str, entry: Any, path: Path) -> dict[str, Any]:
     if not isinstance(entry, dict):
         raise ControlStateError(f"Invalid device lock entry for {serial!r} in {path}")
-    mode = entry.get("mode", "agent")
+    if "mode" not in entry:
+        raise ControlStateError(f"Missing 'mode' for {serial!r} in {path}")
+    mode = entry["mode"]
     if mode not in VALID_MODES:
         raise ControlStateError(f"Invalid mode {mode!r} for {serial!r} in {path}")
     raw_exp = entry.get("private_expires_at")
@@ -328,6 +362,7 @@ class ControlStateStore:
             )
         else:
             self._handovers_path_override = None
+        self._seen_lock_paths: set[str] = set()
 
     @property
     def lock_path(self) -> Path:
@@ -355,15 +390,35 @@ class ControlStateStore:
         files: list[Path] = []
         for f in (
             lp,
-            lp.with_name(f".{lp.name}.lock"),
+            _lock_sentinel_path(lp),
             hp,
-            hp.with_name(f".{hp.name}.lock"),
+            _lock_sentinel_path(hp),
             lp.parent / "state.json",
             hp.parent / "state.json",
         ):
             if f not in files:
                 files.append(f)
         return tuple(dirs), tuple(files)
+
+    def _lock_expected_to_exist(self, lp: Path) -> bool:
+        """Return True if prior state indicates `lock.json` should exist on disk."""
+        key = str(lp.resolve(strict=False))
+        if key in self._seen_lock_paths:
+            return True
+        try:
+            if _lock_sentinel_path(lp).exists():
+                return True
+        except OSError:
+            return True
+        try:
+            if self.handovers_path.exists():
+                return True
+        except OSError:
+            return True
+        return False
+
+    def _mark_lock_seen(self, lp: Path) -> None:
+        self._seen_lock_paths.add(str(lp.resolve(strict=False)))
 
     @contextmanager
     def _lock_both(self) -> Iterator[None]:
@@ -377,14 +432,19 @@ class ControlStateStore:
                 with _file_lock(hp):
                     yield
 
-    def _read_lock_unlocked(self) -> dict[str, Any]:
+    def _read_lock_unlocked(self, *, require_if_expected: bool = True) -> dict[str, Any]:
         p = self.lock_path
         raw = _read_json_unlocked(p)
         if raw is None:
+            if require_if_expected:
+                raise ControlStateError(
+                    f"Control lock file {p} is missing; failing closed until restored or initialized."
+                )
             return _empty_lock_state()
-        raw_devices = raw.get("devices")
-        if raw_devices is None:
-            raw_devices = {}
+        self._mark_lock_seen(p)
+        if "devices" not in raw:
+            raise ControlStateError(f"Missing 'devices' map in {p}: expected JSON object")
+        raw_devices = raw["devices"]
         if not isinstance(raw_devices, dict):
             raise ControlStateError(f"Invalid 'devices' map in {p}: expected JSON object")
         devices = {
@@ -446,6 +506,7 @@ class ControlStateStore:
             },
         }
         _write_json_unlocked(self.lock_path, sanitized)
+        self._mark_lock_seen(self.lock_path)
 
     def _write_handovers_unlocked(self, profile_data: dict[str, Any]) -> None:
         _write_json_unlocked(self.handovers_path, profile_data)
@@ -455,8 +516,8 @@ class ControlStateStore:
         """Downgrade expired agent-initiated Private Mode locks to Takeover Mode.
 
         This releases general tools (`terminal`, `execute_code`, `process_manage`,
-        `vision_analyze`, `computer_use`) while keeping phone control paused.
-        Control NEVER automatically returns to `"agent"`.
+        `browser_exec`, `vision_analyze`, `computer_use`) while keeping phone
+        control paused. Control NEVER automatically returns to `"agent"`.
         """
         changed = False
         for entry in lock_data["devices"].values():
@@ -494,9 +555,13 @@ class ControlStateStore:
                 if (
                     dev_lock is not None
                     and dev_lock.get("mode") == "private"
+                    and dev_lock.get("updated_by") == "agent"
                     and (
                         dev_meta.get("active_handover_id") == hid
-                        or dev_lock.get("updated_by") == "agent"
+                        or (
+                            dev_lock.get("private_expires_at") is not None
+                            and float(dev_lock["private_expires_at"]) <= now
+                        )
                     )
                 ):
                     dev_lock["mode"] = "takeover"
@@ -542,20 +607,85 @@ class ControlStateStore:
             "handovers": copy.deepcopy(profile_data["handovers"]),
         }
 
+    @staticmethod
+    def locked_devices(snap: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return every device currently in `private` or `takeover` mode, strictest first."""
+        locked = [
+            copy.deepcopy(entry)
+            for entry in (snap.get("devices") or {}).values()
+            if isinstance(entry, dict) and entry.get("mode") in ("private", "takeover")
+        ]
+        locked.sort(
+            key=lambda e: (-_MODE_PRIORITY.get(str(e.get("mode") or "agent"), 0), str(e.get("serial") or ""))
+        )
+        return locked
+
+    @staticmethod
+    def any_private_mode(snap: dict[str, Any]) -> Optional[dict[str, Any]]:
+        for entry in (snap.get("devices") or {}).values():
+            if isinstance(entry, dict) and entry.get("mode") == "private":
+                return entry
+        return None
+
+    @staticmethod
+    def any_takeover_mode(snap: dict[str, Any]) -> Optional[dict[str, Any]]:
+        for entry in (snap.get("devices") or {}).values():
+            if isinstance(entry, dict) and entry.get("mode") == "takeover":
+                return entry
+        return None
+
     def lock_snapshot(self) -> dict[str, Any]:
-        """Read ONLY the shared device lock file (profile-neutral, fail-closed)."""
+        """Read ONLY the shared device lock file (profile-neutral, fail-closed).
+
+        Does NOT create `.lock.json.lock` when a brand-new install has never
+        created `lock.json` or `handovers.json`. Once `lock.json` has ever been
+        created (or `.lock.json.lock` / `handovers.json` exists), a missing
+        `lock.json` raises `ControlStateError` (fail-closed).
+        """
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
+        try:
+            lock_exists = lp.exists()
+        except OSError as exc:
+            raise ControlStateError(f"Unable to stat control lock file {lp}: {exc}") from exc
+
+        if not lock_exists and not expected:
+            return _empty_lock_state()
+        if not lock_exists and expected:
+            raise ControlStateError(
+                f"Control lock file {lp} is missing while prior lock or handover state exists."
+            )
+
         now = _now()
-        with _file_lock(self.lock_path):
-            lock_data = self._read_lock_unlocked()
+        with _file_lock(lp):
+            lock_data = self._read_lock_unlocked(require_if_expected=True)
             if self._expire_locks_unlocked(lock_data, now):
                 self._write_lock_unlocked(lock_data)
             return copy.deepcopy(lock_data)
 
     def snapshot(self) -> dict[str, Any]:
         """Read merged shared lock + active-profile handover view (fail-closed)."""
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
+        try:
+            lock_exists = lp.exists()
+        except OSError as exc:
+            raise ControlStateError(f"Unable to stat control lock file {lp}: {exc}") from exc
+
+        if not lock_exists and not expected:
+            return {
+                "version": 2,
+                "devices": {},
+                "handovers": {},
+            }
+        if not lock_exists and expected:
+            raise ControlStateError(
+                f"Control lock file {lp} is missing while prior lock or handover state exists."
+            )
+
         now = _now()
         with self._lock_both():
-            lock_data = self._read_lock_unlocked()
+            lock_data = self._read_lock_unlocked(require_if_expected=True)
             profile_data = self._read_handovers_unlocked()
             lock_changed = self._expire_locks_unlocked(lock_data, now)
             profile_changed, extra_lock_changed = self._expire_handovers_unlocked(profile_data, lock_data, now)
@@ -567,45 +697,63 @@ class ControlStateStore:
 
     def get_device_state(self, serial: str = "") -> dict[str, Any]:
         snap = self.snapshot()
-        key = serial.strip() or "__default__"
         devices = snap["devices"]
-        entry = devices.get(key)
-        if entry is None and key != "__default__":
-            entry = devices.get("__default__")
-        if entry is None:
-            entry = {
-                "serial": key,
-                "mode": "agent",
-                "updated_at": 0.0,
-                "updated_by": "system",
-                "private_expires_at": None,
-                "reason": "",
-                "active_handover_id": None,
-            }
+        locked = self.locked_devices(snap)
+        requested = serial.strip()
+
+        if not requested:
+            # No serial specified: report the strictest outstanding locked device if any exists.
+            if locked:
+                entry = locked[0]
+            else:
+                entry = devices.get("__default__") or {
+                    "serial": "__default__",
+                    "mode": "agent",
+                    "updated_at": 0.0,
+                    "updated_by": "system",
+                    "private_expires_at": None,
+                    "reason": "",
+                    "active_handover_id": None,
+                }
+        else:
+            dev_entry = devices.get(requested)
+            def_entry = devices.get("__default__")
+            if dev_entry is None and def_entry is not None:
+                entry = def_entry
+            elif dev_entry is not None and def_entry is not None and (
+                _MODE_PRIORITY.get(def_entry.get("mode", "agent"), 0)
+                > _MODE_PRIORITY.get(dev_entry.get("mode", "agent"), 0)
+            ):
+                entry = def_entry
+            elif dev_entry is not None:
+                entry = dev_entry
+            else:
+                entry = {
+                    "serial": requested,
+                    "mode": "agent",
+                    "updated_at": 0.0,
+                    "updated_by": "system",
+                    "private_expires_at": None,
+                    "reason": "",
+                    "active_handover_id": None,
+                }
+
         active_handover = None
         hid = entry.get("active_handover_id")
         if hid and hid in snap["handovers"]:
             active_handover = snap["handovers"][hid]
+        elif not requested:
+            for h in snap["handovers"].values():
+                if h.get("status") == "pending":
+                    active_handover = h
+                    break
         return {
             "device": entry,
             "activeHandover": active_handover,
             "anyPrivate": self.any_private_mode(snap),
             "anyTakeover": self.any_takeover_mode(snap),
+            "lockedDevices": locked,
         }
-
-    @staticmethod
-    def any_private_mode(snap: dict[str, Any]) -> Optional[dict[str, Any]]:
-        for entry in (snap.get("devices") or {}).values():
-            if entry.get("mode") == "private":
-                return entry
-        return None
-
-    @staticmethod
-    def any_takeover_mode(snap: dict[str, Any]) -> Optional[dict[str, Any]]:
-        for entry in (snap.get("devices") or {}).values():
-            if entry.get("mode") == "takeover":
-                return entry
-        return None
 
     def set_mode(
         self,
@@ -621,8 +769,11 @@ class ControlStateStore:
             raise ValueError(f"Invalid mode {mode!r}; expected one of {sorted(VALID_MODES)}")
         key = serial.strip() or "__default__"
         now = _now()
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
+
         with self._lock_both():
-            lock_data = self._read_lock_unlocked()
+            lock_data = self._read_lock_unlocked(require_if_expected=expected)
             profile_data = self._read_handovers_unlocked()
             self._expire_locks_unlocked(lock_data, now)
             self._expire_handovers_unlocked(profile_data, lock_data, now)
@@ -664,9 +815,61 @@ class ControlStateStore:
             self._write_handovers_unlocked(profile_data)
             snap = self._merge_snapshot(lock_data, profile_data)
             entry = copy.deepcopy(snap["devices"][key])
+            lock_copy = copy.deepcopy(lock_data)
 
-        _broadcast("state.changed", {"serial": key, "mode": mode, "state": snap})
+        # Broadcast only profile-neutral lock data (never profile handover details)
+        _broadcast_lock_state(key, mode, lock_copy)
         return entry
+
+    def release_all_locks(self, *, updated_by: str = "human", note: str = "") -> dict[str, Any]:
+        """Human-only escape hatch releasing every locked device (including offline & __default__)."""
+        if updated_by != "human":
+            raise PermissionError("Only human confirmation in Hermes Desktop can release device locks.")
+        now = _now()
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
+        session_notifications: list[tuple[str, dict[str, Any], str]] = []
+
+        with self._lock_both():
+            lock_data = self._read_lock_unlocked(require_if_expected=expected)
+            profile_data = self._read_handovers_unlocked()
+            self._expire_locks_unlocked(lock_data, now)
+            self._expire_handovers_unlocked(profile_data, lock_data, now)
+
+            released_serials: list[str] = []
+            for serial, entry in list(lock_data["devices"].items()):
+                if entry.get("mode") in ("private", "takeover"):
+                    entry["mode"] = "agent"
+                    entry["updated_at"] = now
+                    entry["updated_by"] = "human"
+                    entry["private_expires_at"] = None
+                    released_serials.append(serial)
+                    profile_data["devices"][serial] = {
+                        "reason": note.strip()[:300] or "Released by user",
+                        "active_handover_id": None,
+                    }
+
+            for h in profile_data["handovers"].values():
+                if h.get("status") in ("pending", "timed_out"):
+                    h["status"] = "completed"
+                    h["resolved_at"] = now
+                    h["note"] = note.strip()[:500] or "Returned to Agent mode by user"
+                    if h.get("session_id"):
+                        session_notifications.append((str(h["session_id"]), copy.deepcopy(h), str(h.get("serial") or "__default__")))
+
+            self._write_lock_unlocked(lock_data)
+            self._write_handovers_unlocked(profile_data)
+            snap = self._merge_snapshot(lock_data, profile_data)
+            lock_copy = copy.deepcopy(lock_data)
+
+        for sid, ho, serial in session_notifications:
+            _emit_session_event(
+                sid,
+                "state.changed",
+                {"serial": serial, "mode": "agent", "handover": ho, "state": snap},
+            )
+        _broadcast_lock_state("__all__", "agent", lock_copy)
+        return {"released": released_serials, "snapshot": snap}
 
     def request_handover(
         self,
@@ -688,12 +891,38 @@ class ControlStateStore:
         now = _now()
         expires_at = now + timeout
         hid = f"ho_{secrets.token_hex(6)}"
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
 
         with self._lock_both():
-            lock_data = self._read_lock_unlocked()
+            lock_data = self._read_lock_unlocked(require_if_expected=expected)
             profile_data = self._read_handovers_unlocked()
             self._expire_locks_unlocked(lock_data, now)
             self._expire_handovers_unlocked(profile_data, lock_data, now)
+
+            # Security invariant: a new handover MUST NOT weaken Private Mode or shorten its expiry.
+            locks_to_check = [lock_data["devices"].get(key)]
+            if key != "__default__":
+                locks_to_check.append(lock_data["devices"].get("__default__"))
+            for existing_lock in locks_to_check:
+                if not existing_lock or existing_lock.get("mode") != "private":
+                    continue
+                if mode != "private":
+                    raise PermissionError(
+                        "Cannot request a 'takeover' handover while Private Mode is active; "
+                        "only the user can release Private Mode."
+                    )
+                prev_exp = existing_lock.get("private_expires_at")
+                if prev_exp is None:
+                    raise PermissionError(
+                        "Cannot replace an indefinite manual Private Mode lock with a timed handover; "
+                        "wait for the user to release Private Mode."
+                    )
+                if expires_at < float(prev_exp):
+                    raise PermissionError(
+                        "Cannot shorten an active Private Mode lock's expiry via a new handover; "
+                        "wait for the user to release Private Mode or use a longer timeout."
+                    )
 
             # Supersede any prior pending handover on the same device in the active profile
             for existing in profile_data["handovers"].values():
@@ -732,18 +961,29 @@ class ControlStateStore:
             self._write_handovers_unlocked(profile_data)
             snap = self._merge_snapshot(lock_data, profile_data)
             result = copy.deepcopy(handover)
+            lock_copy = copy.deepcopy(lock_data)
 
-        _broadcast(
-            "panel.open",
-            {
-                "serial": "" if key == "__default__" else key,
-                "autoConnect": True,
-                "handoverId": hid,
-                "mode": mode,
-                "reason": clean_reason[:300],
-            },
-        )
-        _broadcast("state.changed", {"serial": key, "mode": mode, "handover": result, "state": snap})
+        # Scope handover details strictly to the owning session's viewers (never broadcast globally)
+        target_sid = result["session_id"]
+        if target_sid:
+            _emit_session_event(
+                target_sid,
+                "panel.open",
+                {
+                    "serial": "" if key == "__default__" else key,
+                    "autoConnect": True,
+                    "handoverId": hid,
+                    "mode": mode,
+                    "reason": clean_reason[:300],
+                },
+            )
+            _emit_session_event(
+                target_sid,
+                "state.changed",
+                {"serial": key, "mode": mode, "handover": result, "state": snap},
+            )
+        # Profile-neutral lock mode notification (device & mode only, zero handover details)
+        _broadcast_lock_state(key, mode, lock_copy)
         return result
 
     def get_handover(self, handover_id: str) -> Optional[dict[str, Any]]:
@@ -760,8 +1000,10 @@ class ControlStateStore:
         """Human confirms handover is complete and optionally returns control to Hermes."""
         hid = handover_id.strip()
         now = _now()
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
         with self._lock_both():
-            lock_data = self._read_lock_unlocked()
+            lock_data = self._read_lock_unlocked(require_if_expected=expected)
             profile_data = self._read_handovers_unlocked()
             self._expire_locks_unlocked(lock_data, now)
             self._expire_handovers_unlocked(profile_data, lock_data, now)
@@ -792,11 +1034,15 @@ class ControlStateStore:
             self._write_handovers_unlocked(profile_data)
             snap = self._merge_snapshot(lock_data, profile_data)
             result = copy.deepcopy(handover)
+            lock_copy = copy.deepcopy(lock_data)
 
-        _broadcast(
-            "state.changed",
-            {"serial": key, "mode": next_mode, "handover": result, "state": snap},
-        )
+        if result.get("session_id"):
+            _emit_session_event(
+                str(result["session_id"]),
+                "state.changed",
+                {"serial": key, "mode": next_mode, "handover": result, "state": snap},
+            )
+        _broadcast_lock_state(key, next_mode, lock_copy)
         return result
 
     def cancel_handover(
@@ -809,8 +1055,10 @@ class ControlStateStore:
         """Cancel a handover while keeping control SAFELY paused (never auto-returning to agent)."""
         hid = handover_id.strip()
         now = _now()
+        lp = self.lock_path
+        expected = self._lock_expected_to_exist(lp)
         with self._lock_both():
-            lock_data = self._read_lock_unlocked()
+            lock_data = self._read_lock_unlocked(require_if_expected=expected)
             profile_data = self._read_handovers_unlocked()
             self._expire_locks_unlocked(lock_data, now)
             self._expire_handovers_unlocked(profile_data, lock_data, now)
@@ -852,11 +1100,15 @@ class ControlStateStore:
             self._write_handovers_unlocked(profile_data)
             snap = self._merge_snapshot(lock_data, profile_data)
             result = copy.deepcopy(handover)
+            lock_copy = copy.deepcopy(lock_data)
 
-        _broadcast(
-            "state.changed",
-            {"serial": key, "mode": safe_mode, "handover": result, "state": snap},
-        )
+        if result.get("session_id"):
+            _emit_session_event(
+                str(result["session_id"]),
+                "state.changed",
+                {"serial": key, "mode": safe_mode, "handover": result, "state": snap},
+            )
+        _broadcast_lock_state(key, safe_mode, lock_copy)
         return result
 
 

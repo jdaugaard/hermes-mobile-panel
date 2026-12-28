@@ -25,7 +25,7 @@ Ask Hermes to perform a task on an Android phone alongside [`phone-harness`](htt
 1. Hermes calls `phone_request_handover` and enters **Private Mode**.
 2. The right-hand **Mobile Panel** opens and connects to the live Android screen.
 3. An interactive handover card appears directly in the chat transcript.
-4. Hermes's `pre_tool_call` hook locks out `phone_exec`, `terminal`, `execute_code`, `process_manage`, `vision_analyze`, `computer_use`, and writes to the plugin's own state files while keyboard input is isolated from the chat composer.
+4. Hermes's `pre_tool_call` hook locks out `phone_exec`, `terminal`, `execute_code`, `process_manage`, `browser_exec`, `vision_analyze`, `computer_use`, and writes to the plugin's own state files while keyboard input is isolated from the chat composer.
 5. You sign in with your mouse and keyboard directly inside Hermes, then click **I've logged in · Return control**.
 6. Hermes automatically resumes from the current app state.
 
